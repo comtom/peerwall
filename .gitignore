@@ -3,4 +3,7 @@ neon-bastion.exe
 serve.exe
 web/game.wasm
 web/wasm_exec.js
+web/peerwall_contract.wasm
 contract/target/
+.tools/
+bridge-src/node_modules/

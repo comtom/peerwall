@@ -41,18 +41,36 @@ Open **2–5 tabs / Incognito windows / browsers** to:
 go run ./cmd/game
 ```
 
-## Deploying Serverlessly on Freenet
+## Live on Freenet (Zero Server!)
 
-On Freenet, `cmd/serve` is not needed at all — the `web/` bundle is hosted as a Freenet Web Container and synced peer-to-peer through the Rust CRDT contract in [`contract/`](contract/src/lib.rs):
+PEERWALL is published on the **Freenet P2P network** as a Web Container:
+
+- **Freenet Web Container Key:** `HWMcVKMghgSjTizbn982i6b2QQcAV8QGa8yyJ9nUuiD1`
+- **Play via your local Freenet node:** `http://127.0.0.1:7509/v1/contract/web/HWMcVKMghgSjTizbn982i6b2QQcAV8QGa8yyJ9nUuiD1/#room=peerwall-alpha`
+- **Rust Room Contract Code Hash (`peerwall_contract.wasm`):** `ErvLLyY1k3FSyMbiuyPuGVUXUCXSVW7EQiwA1f6Hu62j`
+
+Any 3–5 friends running a Freenet node can open that URL on their own `127.0.0.1:7509`, enter the same Room ID, and play completely peer-to-peer with zero central server.
+
+## Building & Deploying Yourself on Freenet
+
+On Freenet, `cmd/serve` is not needed at all — the `web/` bundle is hosted as a Freenet Web Container and synced peer-to-peer through the Rust CRDT contract in [`contract/`](contract/src/lib.rs) via `@freenetorg/freenet-stdlib` ([`bridge-src/index.js`](bridge-src/index.js)):
 
 ```powershell
+# 1. Build the Rust CRDT contract for Freenet
 cd contract
-cargo test
 rustup target add wasm32-unknown-unknown
 cargo build --release --target wasm32-unknown-unknown
-```
+Copy-Item target\wasm32-unknown-unknown\release\freenet_td_contract.wasm ..\web\peerwall_contract.wasm -Force
 
-When hosted inside a Freenet Web Container (`/v1/contract/web/...`) or opened with `?freenet_ws=ws://127.0.0.1:7509/v1/contract/command&contract=<CONTRACT_KEY>`, [`web/freenet-bridge.js`](web/freenet-bridge.js) automatically switches to **`[FREENET P2P]`** mode.
+# 2. Bundle the Freenet WebSocket stdlib bridge
+cd ..\bridge-src
+npm install
+.\node_modules\.bin\esbuild index.js --bundle --format=iife --minify --external:ws --outfile=..\web\freenet-bridge.js
+
+# 3. Publish or update on Freenet
+cd ..
+fdev network website publish .\web\ --key peerwall
+```
 
 ---
 
