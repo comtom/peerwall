@@ -1,0 +1,750 @@
+package ui
+
+import (
+	"fmt"
+	"image/color"
+	"math"
+	"math/rand"
+
+	"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
+	"github.com/hajimehoshi/ebiten/v2/vector"
+
+	"freenet-td/internal/sim"
+)
+
+// Pre-baked procedural textures for silky-smooth 60fps additive neon bloom and cached floor.
+var (
+	glowOrbImg    *ebiten.Image
+	glowRingImg   *ebiten.Image
+	arenaFloorImg *ebiten.Image
+	fxInitOnce    bool
+)
+
+func ensureFXTextures() {
+	if fxInitOnce {
+		return
+	}
+	fxInitOnce = true
+
+	// 1. 64x64 radial bloom orb (smooth exponential falloff, pure white so ColorScale tints it to any neon color!)
+	const sz = 64
+	glowOrbImg = ebiten.NewImage(sz, sz)
+	pix := make([]byte, sz*sz*4)
+	half := float64(sz-1) / 2.0
+	for y := 0; y < sz; y++ {
+		for x := 0; x < sz; x++ {
+			dx := (float64(x) - half) / half
+			dy := (float64(y) - half) / half
+			d := math.Sqrt(dx*dx + dy*dy)
+			if d > 1.0 {
+				continue
+			}
+			// Soft core + wide exponential halo
+			a := math.Pow(1.0-d, 2.4)
+			if d < 0.25 {
+				a = math.Min(1.0, a+0.35*(1.0-d/0.25))
+			}
+			av := uint8(a * 255)
+			idx := (y*sz + x) * 4
+			// Premultiplied white
+			pix[idx+0] = av
+			pix[idx+1] = av
+			pix[idx+2] = av
+			pix[idx+3] = av
+		}
+	}
+	glowOrbImg.WritePixels(pix)
+
+	// 2. 96x96 soft glowing ring texture for shockwaves & frost pulses
+	const rsz = 96
+	glowRingImg = ebiten.NewImage(rsz, rsz)
+	rpix := make([]byte, rsz*rsz*4)
+	rhalf := float64(rsz-1) / 2.0
+	for y := 0; y < rsz; y++ {
+		for x := 0; x < rsz; x++ {
+			dx := (float64(x) - rhalf) / rhalf
+			dy := (float64(y) - rhalf) / rhalf
+			d := math.Sqrt(dx*dx + dy*dy)
+			if d > 1.0 {
+				continue
+			}
+			// Crisp glowing ring around d=0.82 with inner fade
+			distFromRing := math.Abs(d - 0.82)
+			ring := math.Exp(-distFromRing * distFromRing * 95.0)
+			inner := 0.0
+			if d < 0.82 {
+				inner = 0.14 * math.Pow(d/0.82, 2.0)
+			}
+			a := math.Min(1.0, ring+inner)
+			av := uint8(a * 255)
+			idx := (y*rsz + x) * 4
+			rpix[idx+0] = av
+			rpix[idx+1] = av
+			rpix[idx+2] = av
+			rpix[idx+3] = av
+		}
+	}
+	glowRingImg.WritePixels(rpix)
+
+	// 3. Cached high-detail arena floor with subtle radial lighting, sector lines & corner crosshairs
+	aw := sim.GridW * TileSize
+	ah := sim.GridH * TileSize
+	arenaFloorImg = ebiten.NewImage(aw, ah)
+	fpix := make([]byte, aw*ah*4)
+	cxF := float64(aw) * 0.5
+	cyF := float64(ah) * 0.5
+	maxD := math.Hypot(cxF, cyF)
+	for y := 0; y < ah; y++ {
+		ty := y / TileSize
+		for x := 0; x < aw; x++ {
+			tx := x / TileSize
+			d := math.Hypot(float64(x)-cxF, float64(y)-cyF) / maxD
+			// Deep refined midnight-slate radial gradient (brighter center, atmospheric edge vignette)
+			vig := 1.0 - 0.42*d*d
+			checker := 0.0
+			if (tx+ty)%2 == 0 {
+				checker = 2.8
+			}
+			r := uint8(math.Min(255, (11.0+checker)*vig))
+			g := uint8(math.Min(255, (16.5+checker*1.1)*vig))
+			b := uint8(math.Min(255, (30.0+checker*1.5)*vig))
+			idx := (y*aw + x) * 4
+			fpix[idx+0] = r
+			fpix[idx+1] = g
+			fpix[idx+2] = b
+			fpix[idx+3] = 255
+		}
+	}
+	arenaFloorImg.WritePixels(fpix)
+
+	// Crisp hairline grid + major sector lines every 4 tiles + subtle intersection crosshairs
+	for x := 0; x <= sim.GridW; x++ {
+		px := float32(x * TileSize)
+		col := rgba(24, 36, 62, 165)
+		if x%4 == 0 {
+			col = rgba(36, 54, 90, 200)
+		}
+		vector.StrokeLine(arenaFloorImg, px, 0, px, float32(ah), 1, col, false)
+	}
+	for y := 0; y <= sim.GridH; y++ {
+		py := float32(y * TileSize)
+		col := rgba(24, 36, 62, 165)
+		if y%4 == 0 {
+			col = rgba(36, 54, 90, 200)
+		}
+		vector.StrokeLine(arenaFloorImg, 0, py, float32(aw), py, 1, col, false)
+	}
+	for y := 1; y < sim.GridH; y++ {
+		for x := 1; x < sim.GridW; x++ {
+			px := float32(x * TileSize)
+			py := float32(y * TileSize)
+			crossCol := rgba(58, 84, 134, 140)
+			vector.StrokeLine(arenaFloorImg, px-2.5, py, px+2.5, py, 1, crossCol, false)
+			vector.StrokeLine(arenaFloorImg, px, py-2.5, px, py+2.5, 1, crossCol, false)
+		}
+	}
+	// Subtle tactical lane guide markers along the spawn->core corridor
+	for x := 2; x < sim.GridW-2; x += 4 {
+		px := float32(x*TileSize + TileSize/2)
+		py := float32(6*TileSize + TileSize)
+		vector.StrokeCircle(arenaFloorImg, px, py, 5, 1, rgba(44, 72, 118, 90), true)
+	}
+}
+
+func drawArenaFloor(dst *ebiten.Image, sx, sy float32) {
+	ensureFXTextures()
+	op := &ebiten.DrawImageOptions{}
+	op.GeoM.Translate(float64(GridX+sx), float64(GridY+sy))
+	dst.DrawImage(arenaFloorImg, op)
+}
+
+func drawGlowOrb(dst *ebiten.Image, cx, cy, radius float32, c color.RGBA, intensity float32) {
+	ensureFXTextures()
+	if intensity <= 0.01 || radius <= 1 {
+		return
+	}
+	op := &ebiten.DrawImageOptions{}
+	scale := float64(radius*2) / 64.0
+	op.GeoM.Translate(-32, -32)
+	op.GeoM.Scale(scale, scale)
+	op.GeoM.Translate(float64(cx), float64(cy))
+	op.Blend = ebiten.BlendLighter
+	r := float32(c.R) / 255.0 * intensity
+	g := float32(c.G) / 255.0 * intensity
+	b := float32(c.B) / 255.0 * intensity
+	a := float32(c.A) / 255.0 * intensity
+	op.ColorScale.Scale(r, g, b, a)
+	dst.DrawImage(glowOrbImg, op)
+}
+
+func drawGlowRing(dst *ebiten.Image, cx, cy, radius float32, c color.RGBA, intensity float32) {
+	ensureFXTextures()
+	if intensity <= 0.01 || radius <= 2 {
+		return
+	}
+	op := &ebiten.DrawImageOptions{}
+	scale := float64(radius*2) / 96.0
+	op.GeoM.Translate(-48, -48)
+	op.GeoM.Scale(scale, scale)
+	op.GeoM.Translate(float64(cx), float64(cy))
+	op.Blend = ebiten.BlendLighter
+	r := float32(c.R) / 255.0 * intensity
+	g := float32(c.G) / 255.0 * intensity
+	b := float32(c.B) / 255.0 * intensity
+	a := float32(c.A) / 255.0 * intensity
+	op.ColorScale.Scale(r, g, b, a)
+	dst.DrawImage(glowRingImg, op)
+}
+
+type ParticleKind uint8
+
+const (
+	PartSpark ParticleKind = iota
+	PartShard
+	PartFrost
+	PartSmoke
+	PartRing
+)
+
+type Particle struct {
+	Kind      ParticleKind
+	X, Y      float32
+	VX, VY    float32
+	Size      float32
+	MaxSize   float32
+	Angle     float64
+	Spin      float64
+	Col       color.RGBA
+	Life      float32
+	MaxLife   float32
+	Drag      float32
+	Additive  bool
+}
+
+type FloatingText struct {
+	Text    string
+	X, Y    float32
+	VY      float32
+	Col     color.RGBA
+	Life    float32
+	MaxLife float32
+}
+
+type AmbientMote struct {
+	X, Y   float32
+	VX, VY float32
+	Size   float32
+	Phase  float64
+	Col    color.RGBA
+}
+
+type BuildPop struct {
+	Age float32 // 0 -> 1 spring scale-in
+}
+
+type FXManager struct {
+	rng        *rand.Rand
+	particles  []Particle
+	texts      []FloatingText
+	motes      []AmbientMote
+	buildPops  map[sim.Coord]float32
+	towerAngle map[sim.Coord]float64 // smooth turret tracking angle
+
+	ShakeMag      float32
+	ShakeX        float32
+	ShakeY        float32
+	CoreFlash     float32
+	WaveBanner    string
+	WaveBannerTTL float32
+}
+
+func NewFXManager() *FXManager {
+	fx := &FXManager{
+		rng:        rand.New(rand.NewSource(421337)),
+		particles:  make([]Particle, 0, 512),
+		texts:      make([]FloatingText, 0, 64),
+		motes:      make([]AmbientMote, 38),
+		buildPops:  make(map[sim.Coord]float32),
+		towerAngle: make(map[sim.Coord]float64),
+	}
+	for i := range fx.motes {
+		fx.motes[i] = AmbientMote{
+			X:     float32(GridX) + fx.rng.Float32()*float32(sim.GridW*TileSize),
+			Y:     float32(GridY) + fx.rng.Float32()*float32(sim.GridH*TileSize),
+			VX:    (fx.rng.Float32() - 0.35) * 0.35,
+			VY:    (fx.rng.Float32() - 0.5) * 0.25,
+			Size:  1.2 + fx.rng.Float32()*2.0,
+			Phase: fx.rng.Float64() * math.Pi * 2,
+			Col:   PlayerPalette[i%len(PlayerPalette)],
+		}
+	}
+	return fx
+}
+
+func (fx *FXManager) ClearCombat() {
+	fx.particles = fx.particles[:0]
+	fx.texts = fx.texts[:0]
+	fx.ShakeMag = 0
+	fx.CoreFlash = 0
+}
+
+func (fx *FXManager) TriggerBuildPop(c sim.Coord, col color.RGBA) {
+	fx.buildPops[c] = 0.01
+	cx := float32(GridX + c.X*TileSize + TileSize/2)
+	cy := float32(GridY + c.Y*TileSize + TileSize/2)
+	fx.spawnRing(cx, cy, TileSize*1.15, col, 22)
+	fx.spawnSparks(cx, cy, 14, col, 1.4, 3.8, 18, 28)
+}
+
+func (fx *FXManager) TriggerRepairFX(c sim.Coord) {
+	fx.buildPops[c] = 0.25
+	cx := float32(GridX + c.X*TileSize + TileSize/2)
+	cy := float32(GridY + c.Y*TileSize + TileSize/2)
+	fx.spawnRing(cx, cy, TileSize*1.1, ColGood, 24)
+	fx.spawnSparks(cx, cy, 16, ColGood, 1.0, 3.2, 18, 30)
+	fx.spawnFloatText(cx, cy-10, "REPAIRED 100%", ColGood)
+}
+
+func (fx *FXManager) TriggerWaveBanner(wave int) {
+	if sim.IsBossWave(wave) {
+		fx.WaveBanner = fmt.Sprintf("!! WARNING: WAVE %d — DREADNOUGHT BOSS INCOMING !!", wave)
+	} else if wave >= 3 {
+		fx.WaveBanner = fmt.Sprintf("WAVE %d — FLANKERS & EMP DISRUPTORS DEPLOYING", wave)
+	} else {
+		fx.WaveBanner = fmt.Sprintf("WAVE %d — HOSTILES DEPLOYING", wave)
+	}
+	fx.WaveBannerTTL = 115
+}
+
+func (fx *FXManager) AddShake(mag float32) {
+	if mag > fx.ShakeMag {
+		fx.ShakeMag = mag
+	} else {
+		fx.ShakeMag = float32(math.Min(10.0, float64(fx.ShakeMag+mag*0.35)))
+	}
+}
+
+func (fx *FXManager) addParticle(p Particle) {
+	if len(fx.particles) >= 650 {
+		// Recycle oldest
+		fx.particles[0] = p
+		return
+	}
+	fx.particles = append(fx.particles, p)
+}
+
+func (fx *FXManager) spawnRing(x, y, maxRad float32, col color.RGBA, life float32) {
+	fx.addParticle(Particle{
+		Kind:     PartRing,
+		X:        x,
+		Y:        y,
+		Size:     maxRad * 0.18,
+		MaxSize:  maxRad,
+		Col:      col,
+		Life:     life,
+		MaxLife:  life,
+		Additive: true,
+	})
+}
+
+func (fx *FXManager) spawnSparks(x, y float32, count int, col color.RGBA, minSpd, maxSpd, minLife, maxLife float32) {
+	for i := 0; i < count; i++ {
+		ang := fx.rng.Float64() * math.Pi * 2
+		spd := minSpd + fx.rng.Float32()*(maxSpd-minSpd)
+		life := minLife + fx.rng.Float32()*(maxLife-minLife)
+		fx.addParticle(Particle{
+			Kind:     PartSpark,
+			X:        x,
+			Y:        y,
+			VX:       float32(math.Cos(ang)) * spd,
+			VY:       float32(math.Sin(ang)) * spd,
+			Size:     1.8 + fx.rng.Float32()*2.2,
+			Col:      col,
+			Life:     life,
+			MaxLife:  life,
+			Drag:     0.91,
+			Additive: true,
+		})
+	}
+}
+
+func (fx *FXManager) spawnShards(x, y float32, count int, col color.RGBA, speedScale float32) {
+	for i := 0; i < count; i++ {
+		ang := fx.rng.Float64() * math.Pi * 2
+		spd := (1.5 + fx.rng.Float32()*3.6) * speedScale
+		life := 20 + fx.rng.Float32()*22
+		fx.addParticle(Particle{
+			Kind:     PartShard,
+			X:        x,
+			Y:        y,
+			VX:       float32(math.Cos(ang)) * spd,
+			VY:       float32(math.Sin(ang)) * spd,
+			Size:     3.2 + fx.rng.Float32()*3.5,
+			Angle:    ang,
+			Spin:     (fx.rng.Float64() - 0.5) * 0.35,
+			Col:      col,
+			Life:     life,
+			MaxLife:  life,
+			Drag:     0.92,
+			Additive: true,
+		})
+	}
+}
+
+func (fx *FXManager) spawnFloatText(x, y float32, text string, col color.RGBA) {
+	if len(fx.texts) >= 48 {
+		fx.texts = fx.texts[1:]
+	}
+	fx.texts = append(fx.texts, FloatingText{
+		Text:    text,
+		X:       x + (fx.rng.Float32()-0.5)*14,
+		Y:       y - 8,
+		VY:      -0.65 - fx.rng.Float32()*0.35,
+		Col:     col,
+		Life:    38,
+		MaxLife: 38,
+	})
+}
+
+func fpToScreen(fp, origin int) float32 {
+	return float32(origin) + float32(fp)/float32(sim.FP)*TileSize
+}
+
+func (fx *FXManager) IngestSimEvents(events []sim.SimEvent) {
+	for _, ev := range events {
+		x := fpToScreen(ev.XFP, GridX)
+		y := fpToScreen(ev.YFP, GridY)
+		c := PlayerColor(ev.ColorIdx)
+
+		switch ev.Kind {
+		case sim.EventTowerFire:
+			x2 := fpToScreen(ev.X2FP, GridX)
+			y2 := fpToScreen(ev.Y2FP, GridY)
+			ang := math.Atan2(float64(y2-y), float64(x2-x))
+			mx := x + float32(math.Cos(ang))*13
+			my := y + float32(math.Sin(ang))*13
+			switch ev.TowerKind {
+			case sim.TowerPulse:
+				fx.spawnSparks(mx, my, 4, c, 0.8, 2.2, 8, 13)
+			case sim.TowerMortar:
+				fx.spawnSparks(mx, my, 9, ColWarn, 1.0, 2.8, 12, 20)
+				fx.AddShake(1.6)
+			case sim.TowerSniper:
+				fx.spawnSparks(mx, my, 10, color.RGBA{255, 255, 255, 255}, 1.5, 4.0, 10, 18)
+				// Ionized trail particles along beam
+				for i := 1; i <= 7; i++ {
+					t := float32(i) / 8.0
+					fx.spawnSparks(x+(x2-x)*t, y+(y2-y)*t, 1, c, 0.2, 0.9, 10, 18)
+				}
+				fx.AddShake(2.2)
+			}
+
+		case sim.EventFrost:
+			rad := float32(ev.RadiusFP) / float32(sim.FP) * TileSize
+			fx.spawnRing(x, y, rad, ColFrostAura, 22)
+			for i := 0; i < 14; i++ {
+				ang := fx.rng.Float64() * math.Pi * 2
+				r := (0.25 + fx.rng.Float32()*0.75) * rad
+				fx.addParticle(Particle{
+					Kind:     PartFrost,
+					X:        x + float32(math.Cos(ang))*r,
+					Y:        y + float32(math.Sin(ang))*r,
+					VX:       float32(math.Cos(ang)) * 0.5,
+					VY:       float32(math.Sin(ang))*0.5 - 0.3,
+					Size:     3.0 + fx.rng.Float32()*2.5,
+					Angle:    ang,
+					Spin:     0.12,
+					Col:      ColFrostAura,
+					Life:     24,
+					MaxLife:  24,
+					Drag:     0.95,
+					Additive: true,
+				})
+			}
+
+		case sim.EventExplosion:
+			rad := float32(ev.RadiusFP) / float32(sim.FP) * TileSize
+			fx.spawnRing(x, y, rad*1.1, ColWarn, 20)
+			fx.spawnSparks(x, y, 22, ColWarn, 1.5, 5.2, 14, 28)
+			fx.spawnShards(x, y, 10, c, 1.1)
+			fx.AddShake(4.2)
+
+		case sim.EventHit:
+			fx.spawnSparks(x, y, 3, c, 0.9, 2.6, 8, 14)
+			if ev.Amount >= 24 {
+				fx.spawnFloatText(x, y-4, fmt.Sprintf("-%d", ev.Amount), color.RGBA{255, 235, 190, 255})
+			}
+
+		case sim.EventKill:
+			ec := enemyPrimaryColor(ev.EnemyKind)
+			switch ev.EnemyKind {
+			case sim.EnemyBoss:
+				fx.spawnRing(x, y, TileSize*2.6, ColCore, 34)
+				fx.spawnRing(x, y, TileSize*1.7, ColGold, 26)
+				fx.spawnShards(x, y, 34, ColCore, 1.7)
+				fx.spawnSparks(x, y, 42, ColGold, 1.5, 6.5, 22, 44)
+				fx.AddShake(7.5)
+				fx.spawnFloatText(x, y-12, fmt.Sprintf("BOSS DOWN! +%dg", ev.Bounty), ColGold)
+			case sim.EnemyBrute:
+				fx.spawnRing(x, y, TileSize*1.2, ec, 20)
+				fx.spawnShards(x, y, 14, ec, 1.2)
+				fx.spawnSparks(x, y, 14, ColGold, 1.0, 3.8, 14, 24)
+				fx.AddShake(2.0)
+				fx.spawnFloatText(x, y-8, fmt.Sprintf("+%dg", ev.Bounty), ColGold)
+			default:
+				fx.spawnShards(x, y, 8, ec, 0.9)
+				fx.spawnSparks(x, y, 7, c, 0.8, 3.0, 10, 18)
+				fx.spawnFloatText(x, y-6, fmt.Sprintf("+%dg", ev.Bounty), ColGold)
+			}
+
+		case sim.EventEMP:
+			rad := float32(ev.RadiusFP) / float32(sim.FP) * TileSize
+			empCol := rgba(196, 98, 255, 255)
+			fx.spawnRing(x, y, rad, empCol, 22)
+			fx.spawnSparks(x, y, 16, empCol, 1.2, 4.0, 12, 22)
+			fx.AddShake(2.4)
+			fx.spawnFloatText(x, y-10, "EMP JAM!", empCol)
+
+		case sim.EventTowerHit:
+			fx.spawnSparks(x, y, 5, ColWarn, 0.9, 2.8, 8, 16)
+
+		case sim.EventTowerDestroy:
+			fx.spawnRing(x, y, TileSize*1.8, ColBlocked, 28)
+			fx.spawnRing(x, y, TileSize*1.1, c, 20)
+			fx.spawnShards(x, y, 18, c, 1.35)
+			fx.spawnSparks(x, y, 22, ColWarn, 1.4, 4.8, 16, 30)
+			fx.AddShake(4.8)
+			fx.spawnFloatText(x, y-10, "UNIT LOST!", ColBlocked)
+
+		case sim.EventCoreHit:
+			fx.spawnRing(x, y, TileSize*2.2, ColBlocked, 28)
+			fx.spawnShards(x, y, 22, ColBlocked, 1.4)
+			fx.AddShake(6.5)
+			fx.CoreFlash = 1.0
+			fx.spawnFloatText(x-16, y-12, fmt.Sprintf("-%d HP!", ev.Amount), ColBlocked)
+		}
+	}
+}
+
+func (fx *FXManager) SpawnProjectileTrail(p *sim.Projectile, px, py float32) {
+	if p.Kind == sim.TowerMortar {
+		if fx.rng.Intn(2) == 0 {
+			fx.addParticle(Particle{
+				Kind:     PartSpark,
+				X:        px + (fx.rng.Float32()-0.5)*3,
+				Y:        py + (fx.rng.Float32()-0.5)*3,
+				VX:       (fx.rng.Float32() - 0.5) * 0.4,
+				VY:       (fx.rng.Float32() - 0.5) * 0.4,
+				Size:     2.8,
+				Col:      ColWarn,
+				Life:     12,
+				MaxLife:  12,
+				Drag:     0.9,
+				Additive: true,
+			})
+		}
+	} else if fx.rng.Intn(3) == 0 {
+		fx.addParticle(Particle{
+			Kind:     PartSpark,
+			X:        px,
+			Y:        py,
+			Size:     1.8,
+			Col:      PlayerColor(p.ColorIdx),
+			Life:     7,
+			MaxLife:  7,
+			Drag:     0.9,
+			Additive: true,
+		})
+	}
+}
+
+func (fx *FXManager) Update(animTick int) {
+	// Screen shake decay
+	if fx.ShakeMag > 0.1 {
+		fx.ShakeX = (fx.rng.Float32()*2 - 1) * fx.ShakeMag
+		fx.ShakeY = (fx.rng.Float32()*2 - 1) * fx.ShakeMag
+		fx.ShakeMag *= 0.84
+	} else {
+		fx.ShakeMag = 0
+		fx.ShakeX = 0
+		fx.ShakeY = 0
+	}
+
+	if fx.CoreFlash > 0 {
+		fx.CoreFlash -= 0.045
+		if fx.CoreFlash < 0 {
+			fx.CoreFlash = 0
+		}
+	}
+
+	if fx.WaveBannerTTL > 0 {
+		fx.WaveBannerTTL--
+	}
+
+	// Build spring pop animations
+	for c, age := range fx.buildPops {
+		age += 0.08
+		if age >= 1.0 {
+			delete(fx.buildPops, c)
+		} else {
+			fx.buildPops[c] = age
+		}
+	}
+
+	// Ambient drifting cyber motes
+	minX := float32(GridX)
+	maxX := float32(GridX + sim.GridW*TileSize)
+	minY := float32(GridY)
+	maxY := float32(GridY + sim.GridH*TileSize)
+	for i := range fx.motes {
+		m := &fx.motes[i]
+		m.X += m.VX
+		m.Y += m.VY
+		if m.X < minX {
+			m.X = maxX
+		} else if m.X > maxX {
+			m.X = minX
+		}
+		if m.Y < minY {
+			m.Y = maxY
+		} else if m.Y > maxY {
+			m.Y = minY
+		}
+	}
+
+	// Particles
+	kept := fx.particles[:0]
+	for _, p := range fx.particles {
+		p.Life--
+		if p.Life <= 0 {
+			continue
+		}
+		if p.Kind == PartRing {
+			prog := 1.0 - p.Life/p.MaxLife
+			eased := 1.0 - (1.0-prog)*(1.0-prog)
+			p.Size = p.MaxSize * (0.15 + 0.85*eased)
+		} else {
+			p.X += p.VX
+			p.Y += p.VY
+			if p.Drag > 0 {
+				p.VX *= p.Drag
+				p.VY *= p.Drag
+			}
+			p.Angle += p.Spin
+		}
+		kept = append(kept, p)
+	}
+	fx.particles = kept
+
+	// Floating texts
+	keptT := fx.texts[:0]
+	for _, t := range fx.texts {
+		t.Life--
+		if t.Life <= 0 {
+			continue
+		}
+		t.Y += t.VY
+		t.VY *= 0.96
+		keptT = append(keptT, t)
+	}
+	fx.texts = keptT
+}
+
+func (fx *FXManager) BuildScale(c sim.Coord) float32 {
+	age, ok := fx.buildPops[c]
+	if !ok {
+		return 1.0
+	}
+	// Elastic overshoot pop-in (0.3 -> 1.18 -> 1.0)
+	if age < 0.6 {
+		t := age / 0.6
+		return 0.35 + 0.83*t
+	}
+	t := (age - 0.6) / 0.4
+	return 1.18 - 0.18*t
+}
+
+func (fx *FXManager) SmoothTurretAngle(c sim.Coord, targetAngle float64, hasTarget bool) float64 {
+	cur, exists := fx.towerAngle[c]
+	if !exists {
+		if hasTarget {
+			fx.towerAngle[c] = targetAngle
+			return targetAngle
+		}
+		fx.towerAngle[c] = 0
+		return 0
+	}
+	if !hasTarget {
+		return cur
+	}
+	diff := targetAngle - cur
+	for diff > math.Pi {
+		diff -= 2 * math.Pi
+	}
+	for diff < -math.Pi {
+		diff += 2 * math.Pi
+	}
+	cur += diff * 0.28
+	fx.towerAngle[c] = cur
+	return cur
+}
+
+func (fx *FXManager) DrawAmbient(screen *ebiten.Image, animTick int) {
+	for _, m := range fx.motes {
+		pulse := float32(0.35 + 0.35*math.Sin(float64(animTick)*0.04+m.Phase))
+		vector.DrawFilledCircle(screen, m.X+fx.ShakeX, m.Y+fx.ShakeY, m.Size, withAlpha(m.Col, uint8(pulse*110)), true)
+	}
+}
+
+func (fx *FXManager) DrawParticles(screen *ebiten.Image) {
+	sx, sy := fx.ShakeX, fx.ShakeY
+	for _, p := range fx.particles {
+		alphaFrac := p.Life / p.MaxLife
+		if alphaFrac < 0 {
+			alphaFrac = 0
+		}
+		px, py := p.X+sx, p.Y+sy
+
+		switch p.Kind {
+		case PartRing:
+			drawGlowRing(screen, px, py, p.Size, p.Col, alphaFrac*0.95)
+		case PartSpark:
+			drawGlowOrb(screen, px, py, p.Size*2.4, p.Col, alphaFrac*0.65)
+			vector.DrawFilledCircle(screen, px, py, p.Size*alphaFrac, withAlpha(color.RGBA{255, 255, 255, 255}, uint8(alphaFrac*240)), true)
+		case PartShard:
+			rad := p.Size * (0.4 + 0.6*alphaFrac)
+			col := withAlpha(p.Col, uint8(alphaFrac*240))
+			x1 := px + float32(math.Cos(p.Angle))*rad
+			y1 := py + float32(math.Sin(p.Angle))*rad
+			x2 := px - float32(math.Cos(p.Angle))*rad*0.8
+			y2 := py - float32(math.Sin(p.Angle))*rad*0.8
+			vector.StrokeLine(screen, x1, y1, x2, y2, 2.2, col, true)
+			drawGlowOrb(screen, px, py, rad*1.6, p.Col, alphaFrac*0.45)
+		case PartFrost:
+			rad := p.Size * alphaFrac
+			drawRegularPoly(screen, px, py, rad, 6, p.Angle, withAlpha(p.Col, uint8(alphaFrac*220)), 1.4)
+		}
+	}
+}
+
+func (fx *FXManager) DrawFloatingTexts(screen *ebiten.Image) {
+	sx, sy := fx.ShakeX, fx.ShakeY
+	for _, t := range fx.texts {
+		alphaFrac := t.Life / t.MaxLife
+		tx := int(t.X+sx) - len(t.Text)*3
+		ty := int(t.Y + sy)
+		bgA := uint8(alphaFrac * 185)
+		vector.DrawFilledRect(screen, float32(tx-3), float32(ty-1), float32(len(t.Text)*6+6), 14, rgba(8, 12, 22, bgA), false)
+		vector.StrokeRect(screen, float32(tx-3), float32(ty-1), float32(len(t.Text)*6+6), 14, 1, withAlpha(t.Col, uint8(alphaFrac*130)), false)
+		ebitenutil.DebugPrintAt(screen, t.Text, tx, ty)
+	}
+
+	// Crimson edge vignette pulse when Core is breached
+	if fx.CoreFlash > 0.02 {
+		a := uint8(fx.CoreFlash * 120)
+		arenaW := float32(sim.GridW * TileSize)
+		arenaH := float32(sim.GridH * TileSize)
+		vector.StrokeRect(screen, GridX, GridY, arenaW, arenaH, 8, rgba(255, 42, 78, a), false)
+	}
+}

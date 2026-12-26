@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PEERWALL — Async Co-op Tower Defense on Freenet</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #080c16;
+      color: #cfe8ff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #loading {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      background: radial-gradient(circle at center, #11192e 0%, #080c16 70%);
+      z-index: 10;
+    }
+    #loading img {
+      width: min(440px, 82vw);
+      height: auto;
+      border-radius: 8px;
+      filter: drop-shadow(0 0 24px rgba(0, 226, 255, 0.28));
+    }
+    .spinner {
+      width: 34px;
+      height: 34px;
+      border: 3px solid #1e2d4a;
+      border-top-color: #00e2ff;
+      border-right-color: #ff4cb2;
+      border-radius: 50%;
+      animation: spin 0.85s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #status { font-size: 13px; color: #8cb2db; letter-spacing: 0.04em; }
+  </style>
+</head>
+<body>
+  <div id="loading">
+    <img src="peerwall-logo.png" alt="PEERWALL" />
+    <div class="spinner"></div>
+    <div id="status">Loading Go + Ebitengine WebAssembly...</div>
+  </div>
+
+  <script src="wasm_exec.js"></script>
+  <script src="freenet-bridge.js"></script>
+  <script>
+    (async () => {
+      const statusEl = document.getElementById("status");
+      try {
+        if (window.FreenetTD && window.FreenetTD.tryAutoConnect) {
+          statusEl.textContent = "Checking local Freenet node...";
+          await window.FreenetTD.tryAutoConnect();
+        }
+
+        statusEl.textContent = "Booting PEERWALL WASM engine...";
+        const go = new Go();
+        const resp = await fetch("game.wasm");
+        const bytes = await resp.arrayBuffer();
+        const result = await WebAssembly.instantiate(bytes, go.importObject);
+        document.getElementById("loading").style.display = "none";
+        go.run(result.instance);
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "Failed to start WASM: " + err.message;
+      }
+    })();
+  </script>
+</body>
+</html>

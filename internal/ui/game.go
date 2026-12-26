@@ -1,0 +1,906 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/inpututil"
+
+	"freenet-td/internal/sim"
+	fsync "freenet-td/internal/sync"
+)
+
+type ToolMode int
+
+const (
+	ToolInspect ToolMode = iota
+	ToolWall
+	ToolPulse
+	ToolFrost
+	ToolMortar
+	ToolSniper
+	ToolPing
+)
+
+func (m ToolMode) TowerKind() (sim.TowerKind, bool) {
+	switch m {
+	case ToolWall:
+		return sim.TowerWall, true
+	case ToolPulse:
+		return sim.TowerPulse, true
+	case ToolFrost:
+		return sim.TowerFrost, true
+	case ToolMortar:
+		return sim.TowerMortar, true
+	case ToolSniper:
+		return sim.TowerSniper, true
+	default:
+		return "", false
+	}
+}
+
+var quickPingTexts = []string{
+	"Need Slow!",
+	"Cover Here!",
+	"Extend Maze!",
+	"Upgrade!",
+}
+
+type Game struct {
+	transport fsync.Transport
+	idStore   fsync.LocalIdentityStore
+	identity  sim.Identity
+
+	// Lobby state
+	inLobby     bool
+	nameInput   string
+	roomInput   string
+	colorChoice int
+	focusField  int // 0=name, 1=room
+
+	// Synchronized CRDT Room state
+	room *sim.RoomState
+	snap *sim.WorldSnapshot
+
+	mu            sync.Mutex
+	pendingRemote []*sim.RoomState
+
+	// Local UI state
+	tool           ToolMode
+	pingPresetIdx  int
+	selectedTile   *sim.Coord
+	hoverTile      *sim.Coord
+	hoverCanPlace  bool
+	hoverPath      []sim.Coord
+	statusToast    string
+	statusToastTTL int
+	animTick       int
+
+	// Replay playback state
+	replaying       bool
+	replayRunner    *sim.WaveRunner
+	replayWave      int
+	replaySpeed     int // 1, 2, or 4
+	replaySubTick   int
+	replayAlpha     float32
+	lastSeenWave    int
+	showWaveSummary bool
+	dismissedDefeat bool
+
+	// Visual FX, particles & retro arcade audio
+	fx  *FXManager
+	sfx *SFXEngine
+}
+
+func NewGame() *Game {
+	store := fsync.NewIdentityStore()
+	id, defaultName := store.LoadOrCreate("")
+	roomID := store.InitialRoomID()
+
+	return &Game{
+		transport:   fsync.NewTransport(),
+		idStore:     store,
+		identity:    id,
+		inLobby:     true,
+		nameInput:   defaultName,
+		roomInput:   roomID,
+		colorChoice: 0,
+		focusField:  0,
+		tool:        ToolWall,
+		replaySpeed: 2,
+		replayAlpha: 1.0,
+		fx:          NewFXManager(),
+		sfx:         NewSFXEngine(),
+	}
+}
+
+func (g *Game) Layout(outsideWidth, outsideHeight int) (int, int) {
+	return ScreenW, ScreenH
+}
+
+func (g *Game) joinRoom() {
+	roomID := strings.TrimSpace(g.roomInput)
+	if roomID == "" {
+		roomID = "peerwall-alpha"
+	}
+	name := strings.TrimSpace(g.nameInput)
+	if name == "" {
+		name = "Peer-" + strings.ToUpper(g.identity.PubKeyHex[:4])
+	}
+	g.roomInput = roomID
+	g.nameInput = name
+	g.idStore.SaveName(name)
+
+	seed := sim.SeedFromString(roomID)
+	g.room = sim.NewRoomState(roomID, seed)
+
+	// Register ourselves immediately
+	p := sim.PlayerInfo{
+		PubKey:     g.identity.PubKeyHex,
+		Name:       name,
+		ColorIdx:   g.colorChoice,
+		JoinedWave: 1,
+		Seq:        1,
+	}
+	p.Sign(roomID, g.identity)
+	g.room.Players[p.PubKey] = p
+
+	g.snap = sim.ReduceRoomState(g.room)
+	g.lastSeenWave = g.snap.LastCompletedWave
+	g.inLobby = false
+
+	_ = g.transport.Connect(roomID, g.room, func(remote *sim.RoomState) {
+		g.mu.Lock()
+		g.pendingRemote = append(g.pendingRemote, remote)
+		g.mu.Unlock()
+	})
+	g.sfx.Play(SfxReady, g.animTick)
+	g.toast(fmt.Sprintf("Joined '%s' via %s", roomID, g.transport.Mode()))
+}
+
+func (g *Game) toast(msg string) {
+	g.statusToast = msg
+	g.statusToastTTL = 220
+}
+
+func (g *Game) Update() error {
+	g.animTick++
+	g.fx.Update(g.animTick)
+	if g.statusToastTTL > 0 {
+		g.statusToastTTL--
+	}
+
+	if g.inLobby {
+		g.updateLobby()
+		return nil
+	}
+
+	g.drainRemoteUpdates()
+	g.updateHover()
+	g.handleHotkeys()
+	g.handleClicks()
+
+	if g.replaying && g.replayRunner != nil {
+		// Game runs at 60fps; sim is 30 ticks/sec.
+		// speed=1 -> 1 sim step per 2 render frames (with 0.5 -> 1.0 smooth interpolation!)
+		// speed=2 -> 1 sim step per 1 render frame
+		// speed=4 -> 2 sim steps per 1 render frame
+		g.replaySubTick++
+		steps := 0
+		switch g.replaySpeed {
+		case 1:
+			if g.replaySubTick%2 == 0 {
+				steps = 1
+				g.replayAlpha = 1.0
+			} else {
+				g.replayAlpha = 0.5
+			}
+		case 2:
+			steps = 1
+			g.replayAlpha = 1.0
+		case 4:
+			steps = 2
+			g.replayAlpha = 1.0
+		default:
+			steps = 1
+			g.replayAlpha = 1.0
+		}
+		wasDone := g.replayRunner.Done
+		for i := 0; i < steps && !g.replayRunner.Done; i++ {
+			g.replayRunner.Step()
+			g.fx.IngestSimEvents(g.replayRunner.StepEvents)
+			g.sfx.PlaySimEvents(g.replayRunner.StepEvents, g.animTick)
+		}
+		if !wasDone && g.replayRunner.Done {
+			g.showWaveSummary = true
+			if g.replayRunner.CoreHP > 0 {
+				g.sfx.Play(SfxWaveClear, g.animTick)
+			} else {
+				g.sfx.Play(SfxGameOver, g.animTick)
+			}
+		}
+	}
+
+	return nil
+}
+
+func (g *Game) updateLobby() {
+	// Text typing
+	chars := ebiten.AppendInputChars(nil)
+	for _, r := range chars {
+		if r < 32 || r > 126 {
+			continue
+		}
+		if g.focusField == 0 && len(g.nameInput) < 14 {
+			g.nameInput += string(r)
+		} else if g.focusField == 1 && len(g.roomInput) < 22 {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+				g.roomInput += string(r)
+			}
+		}
+	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyBackspace) {
+		if g.focusField == 0 && len(g.nameInput) > 0 {
+			g.nameInput = g.nameInput[:len(g.nameInput)-1]
+		} else if g.focusField == 1 && len(g.roomInput) > 0 {
+			g.roomInput = g.roomInput[:len(g.roomInput)-1]
+		}
+	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyTab) {
+		g.focusField = 1 - g.focusField
+	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyEnter) {
+		g.joinRoom()
+		return
+	}
+
+	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
+		mx, my := ebiten.CursorPosition()
+		if lobbyNameRect().Contains(mx, my) {
+			g.focusField = 0
+		} else if lobbyRoomRect().Contains(mx, my) {
+			g.focusField = 1
+		} else if lobbyJoinRect().Contains(mx, my) {
+			g.joinRoom()
+			return
+		} else {
+			for i := 0; i < sim.MaxPlayers; i++ {
+				if lobbyColorRect(i).Contains(mx, my) {
+					g.colorChoice = i
+				}
+			}
+		}
+	}
+}
+
+func (g *Game) drainRemoteUpdates() {
+	g.mu.Lock()
+	if len(g.pendingRemote) == 0 {
+		g.mu.Unlock()
+		return
+	}
+	batch := g.pendingRemote
+	g.pendingRemote = nil
+	g.mu.Unlock()
+
+	changed := false
+	needsReply := false
+	restarted := false
+	for _, rem := range batch {
+		if rem.Epoch > g.room.Epoch {
+			restarted = true
+			changed = true
+		} else if rem.Epoch == g.room.Epoch {
+			// If we know anything the sender doesn't yet have, reply once so both peers converge!
+			if !g.room.Delta(rem.Summarize()).IsEmpty() {
+				needsReply = true
+			}
+			if !rem.Delta(g.room.Summarize()).IsEmpty() {
+				changed = true
+			}
+		} else {
+			// Remote peer is on an older epoch -> push our newer restarted room back to them!
+			needsReply = true
+		}
+		g.room = sim.Merge(g.room, rem)
+	}
+	if !changed {
+		if needsReply {
+			_ = g.transport.Publish(g.room)
+		}
+		return
+	}
+
+	if restarted {
+		g.stopReplay()
+		g.lastSeenWave = 0
+		g.selectedTile = nil
+		g.dismissedDefeat = false
+		g.sfx.Play(SfxReady, g.animTick)
+		g.toast(fmt.Sprintf("Room restarted! Fresh map (Run #%d)", g.room.Epoch+1))
+	}
+
+	// Ensure our player info is in the merged room with a valid JoinedWave and non-clashing color if we just joined an ongoing/restarted game.
+	me, exists := g.room.Players[g.identity.PubKeyHex]
+	if !exists {
+		snapTmp := sim.ReduceRoomState(g.room)
+		p := sim.PlayerInfo{
+			PubKey:     g.identity.PubKeyHex,
+			Name:       g.nameInput,
+			ColorIdx:   g.pickNonConflictingColor(g.identity.PubKeyHex, g.colorChoice),
+			JoinedWave: snapTmp.CurrentWave,
+			Seq:        1,
+		}
+		p.Sign(g.room.RoomID, g.identity)
+		g.room.Players[p.PubKey] = p
+		needsReply = true
+	} else {
+		// If we joined at wave 1 locally before syncing an existing room, fix wave/color clash cleanly.
+		snapTmp := sim.ReduceRoomState(g.room)
+		newColor := g.pickNonConflictingColor(me.PubKey, me.ColorIdx)
+		needBump := false
+		if me.Seq == 1 && len(g.room.Waves) > 0 && snapTmp.LastCompletedWave >= 1 {
+			if _, actedW1 := g.room.Waves[1][me.PubKey]; !actedW1 && me.JoinedWave == 1 && snapTmp.CurrentWave > 1 {
+				me.JoinedWave = snapTmp.CurrentWave
+				needBump = true
+			}
+		}
+		if me.Seq == 1 && newColor != me.ColorIdx {
+			// Deterministic tie-break: higher pubkey yields color if two peers picked the same one.
+			for pk, other := range g.room.Players {
+				if pk != me.PubKey && other.ColorIdx == me.ColorIdx && pk < me.PubKey {
+					me.ColorIdx = newColor
+					needBump = true
+					break
+				}
+			}
+		}
+		if needBump {
+			me.Seq++
+			me.Sign(g.room.RoomID, g.identity)
+			g.room.Players[me.PubKey] = me
+			needsReply = true
+		}
+	}
+
+	g.recomputeSnapshot(true)
+	if needsReply {
+		_ = g.transport.Publish(g.room)
+	}
+}
+
+func (g *Game) pickNonConflictingColor(myKey string, preferred int) int {
+	used := make([]bool, sim.MaxPlayers)
+	for pk, p := range g.room.Players {
+		if pk == myKey {
+			continue
+		}
+		if p.ColorIdx >= 0 && p.ColorIdx < sim.MaxPlayers {
+			used[p.ColorIdx] = true
+		}
+	}
+	if preferred >= 0 && preferred < sim.MaxPlayers && !used[preferred] {
+		return preferred
+	}
+	for i := 0; i < sim.MaxPlayers; i++ {
+		if !used[i] {
+			return i
+		}
+	}
+	return preferred % sim.MaxPlayers
+}
+
+func (g *Game) recomputeSnapshot(autoReplay bool) {
+	var prevTowers map[sim.Coord]*sim.Tower
+	if g.snap != nil && g.snap.BuildBoard != nil {
+		prevTowers = g.snap.BuildBoard.Towers
+	}
+	g.snap = sim.ReduceRoomState(g.room)
+
+	// Trigger neon build/upgrade/repair bursts + SFX whenever any player (local or remote!) edits a tower
+	if prevTowers != nil && g.snap.BuildBoard != nil {
+		for c, t := range g.snap.BuildBoard.Towers {
+			old, existed := prevTowers[c]
+			if !existed || old.Kind != t.Kind {
+				g.fx.TriggerBuildPop(c, PlayerColor(t.ColorIdx))
+				g.sfx.Play(SfxBuild, g.animTick)
+			} else if old.Level != t.Level {
+				g.fx.TriggerBuildPop(c, PlayerColor(t.ColorIdx))
+				g.sfx.Play(SfxUpgrade, g.animTick)
+			} else if t.HP > old.HP {
+				g.fx.TriggerRepairFX(c)
+				g.sfx.Play(SfxRepair, g.animTick)
+			}
+		}
+	}
+
+	if autoReplay && g.snap.LastCompletedWave > g.lastSeenWave && g.snap.LastWaveBoardPre != nil {
+		g.lastSeenWave = g.snap.LastCompletedWave
+		g.startReplay(g.snap.LastCompletedWave)
+	}
+}
+
+func (g *Game) startReplay(wave int) {
+	if g.snap == nil || g.snap.LastWaveBoardPre == nil {
+		return
+	}
+	players := g.snap.LastWavePlayers
+	if players < 1 {
+		players = 1
+	}
+	g.replaying = true
+	g.showWaveSummary = false
+	g.replayWave = wave
+	g.replayRunner = sim.NewWaveRunner(g.snap.LastWaveBoardPre, wave, g.room.Seed, players)
+	g.replaySubTick = 0
+	g.replayAlpha = 1.0
+	g.fx.ClearCombat()
+	g.fx.TriggerWaveBanner(wave)
+	if sim.IsBossWave(wave) {
+		g.sfx.Play(SfxBossStart, g.animTick)
+	} else {
+		g.sfx.Play(SfxWaveStart, g.animTick)
+	}
+}
+
+func (g *Game) stopReplay() {
+	g.replaying = false
+	g.showWaveSummary = false
+	g.replayRunner = nil
+	g.fx.ClearCombat()
+}
+
+// restartRoom increments the CRDT RoomState Epoch with a brand-new seeded map,
+// wiping previous waves and seamlessly resetting all connected peers into Wave 1!
+func (g *Game) restartRoom() {
+	if g.room == nil {
+		return
+	}
+	nextEpoch := g.room.Epoch + 1
+	newSeed := sim.SeedFromString(fmt.Sprintf("%s:epoch:%d", g.room.RoomID, nextEpoch))
+	fresh := sim.NewRoomState(g.room.RoomID, newSeed)
+	fresh.Epoch = nextEpoch
+
+	myColor := g.colorChoice
+	if me, ok := g.room.Players[g.identity.PubKeyHex]; ok {
+		myColor = me.ColorIdx
+	}
+	p := sim.PlayerInfo{
+		PubKey:     g.identity.PubKeyHex,
+		Name:       g.nameInput,
+		ColorIdx:   myColor,
+		JoinedWave: 1,
+		Seq:        1,
+	}
+	p.Sign(fresh.RoomID, g.identity)
+	fresh.Players[p.PubKey] = p
+
+	g.room = fresh
+	g.lastSeenWave = 0
+	g.selectedTile = nil
+	g.dismissedDefeat = false
+	g.stopReplay()
+	g.snap = sim.ReduceRoomState(g.room)
+	_ = g.transport.Publish(g.room)
+	g.sfx.Play(SfxReady, g.animTick)
+	g.toast(fmt.Sprintf("ROOM RESTARTED! New fortress (Run #%d)", nextEpoch+1))
+}
+
+func (g *Game) currentPlan() sim.PlayerWavePlan {
+	w := g.snap.CurrentWave
+	if wm := g.room.Waves[w]; wm != nil {
+		if plan, ok := wm[g.identity.PubKeyHex]; ok {
+			return plan
+		}
+	}
+	return sim.PlayerWavePlan{
+		PubKey: g.identity.PubKeyHex,
+		Wave:   w,
+	}
+}
+
+func (g *Game) commitPlan(plan sim.PlayerWavePlan) {
+	w := g.snap.CurrentWave
+	if g.room.Waves[w] == nil {
+		g.room.Waves[w] = make(map[string]sim.PlayerWavePlan)
+	}
+	plan.PubKey = g.identity.PubKeyHex
+	plan.Wave = w
+	plan.Rev++
+	plan.Sign(g.room.RoomID, g.identity)
+	g.room.Waves[w][g.identity.PubKeyHex] = plan
+
+	g.recomputeSnapshot(true)
+	_ = g.transport.Publish(g.room)
+}
+
+func (g *Game) updateHover() {
+	mx, my := ebiten.CursorPosition()
+	gx := (mx - GridX) / TileSize
+	gy := (my - GridY) / TileSize
+	if mx < GridX || my < GridY || !sim.InBounds(gx, gy) {
+		g.hoverTile = nil
+		g.hoverCanPlace = false
+		g.hoverPath = nil
+		return
+	}
+	c := sim.Coord{X: gx, Y: gy}
+	g.hoverTile = &c
+
+	if !g.replaying && g.snap != nil && g.snap.BuildBoard != nil {
+		if _, isBuild := g.tool.TowerKind(); isBuild {
+			ok, path := g.snap.BuildBoard.PreviewBuildPath(gx, gy)
+			g.hoverCanPlace = ok
+			g.hoverPath = path
+		} else {
+			g.hoverCanPlace = false
+			g.hoverPath = nil
+		}
+	}
+}
+
+func (g *Game) handleHotkeys() {
+	if inpututil.IsKeyJustPressed(ebiten.Key1) {
+		g.tool = ToolWall
+	} else if inpututil.IsKeyJustPressed(ebiten.Key2) {
+		g.tool = ToolPulse
+	} else if inpututil.IsKeyJustPressed(ebiten.Key3) {
+		g.tool = ToolFrost
+	} else if inpututil.IsKeyJustPressed(ebiten.Key4) {
+		g.tool = ToolMortar
+	} else if inpututil.IsKeyJustPressed(ebiten.Key5) {
+		g.tool = ToolSniper
+	} else if inpututil.IsKeyJustPressed(ebiten.KeyP) {
+		g.tool = ToolPing
+	} else if inpututil.IsKeyJustPressed(ebiten.KeyEscape) {
+		g.tool = ToolInspect
+		g.selectedTile = nil
+	} else if inpututil.IsKeyJustPressed(ebiten.KeyU) && !g.replaying {
+		g.tryUpgradeSelected()
+	} else if inpututil.IsKeyJustPressed(ebiten.KeyR) && !g.replaying {
+		g.tryRepairSelected()
+	} else if inpututil.IsKeyJustPressed(ebiten.KeyX) && !g.replaying {
+		g.trySellSelected()
+	} else if inpututil.IsKeyJustPressed(ebiten.KeyM) {
+		g.sfx.Muted = !g.sfx.Muted
+		if g.sfx.Muted {
+			g.toast("Audio muted [M]")
+		} else {
+			g.sfx.Play(SfxPing, g.animTick)
+			g.toast("Retro Arcade SFX enabled [M]")
+		}
+	} else if inpututil.IsKeyJustPressed(ebiten.KeySpace) {
+		if g.replaying {
+			if g.showWaveSummary {
+				g.stopReplay()
+			} else {
+				g.cycleReplaySpeed()
+			}
+		} else if !g.snap.GameOver {
+			g.toggleReady()
+		}
+	}
+}
+
+func (g *Game) cycleReplaySpeed() {
+	switch g.replaySpeed {
+	case 1:
+		g.replaySpeed = 2
+	case 2:
+		g.replaySpeed = 4
+	default:
+		g.replaySpeed = 1
+	}
+}
+
+func (g *Game) handleClicks() {
+	mx, my := ebiten.CursorPosition()
+
+	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonRight) {
+		g.tool = ToolInspect
+		if g.hoverTile != nil {
+			c := *g.hoverTile
+			g.selectedTile = &c
+		}
+		return
+	}
+
+	if !inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
+		return
+	}
+
+	// Top bar mute button (works in both build & replay modes!)
+	if topMuteRect().Contains(mx, my) {
+		g.sfx.Muted = !g.sfx.Muted
+		if g.sfx.Muted {
+			g.toast("Audio muted [M]")
+		} else {
+			g.sfx.Play(SfxPing, g.animTick)
+			g.toast("Retro Arcade SFX enabled [M]")
+		}
+		return
+	}
+
+	// Wave summary / Defeat modal clicks
+	showDefeat := g.snap.GameOver && !g.replaying && !g.dismissedDefeat
+	if (g.replaying && g.showWaveSummary) || showDefeat {
+		if g.snap.GameOver || (g.replayRunner != nil && g.replayRunner.CoreHP <= 0) {
+			if defeatRestartRect().Contains(mx, my) {
+				g.restartRoom()
+				return
+			}
+			if defeatReplayRect().Contains(mx, my) && g.snap.LastCompletedWave > 0 {
+				g.dismissedDefeat = false
+				g.startReplay(g.snap.LastCompletedWave)
+				return
+			}
+			if defeatInspectRect().Contains(mx, my) {
+				g.stopReplay()
+				g.dismissedDefeat = true
+				return
+			}
+			return
+		}
+		if summaryContinueRect().Contains(mx, my) {
+			g.stopReplay()
+			return
+		}
+		if summaryReplayRect().Contains(mx, my) {
+			g.startReplay(g.replayWave)
+			return
+		}
+		return
+	}
+
+	// Bottom toolbar buttons
+	if g.replaying {
+		if bottomBtnRect(0).Contains(mx, my) {
+			g.replaySpeed = 1
+			return
+		}
+		if bottomBtnRect(1).Contains(mx, my) {
+			g.replaySpeed = 2
+			return
+		}
+		if bottomBtnRect(2).Contains(mx, my) {
+			g.replaySpeed = 4
+			return
+		}
+		if bottomBtnRect(3).Contains(mx, my) {
+			g.startReplay(g.replayWave)
+			return
+		}
+		if bottomBtnRect(4).Contains(mx, my) {
+			g.stopReplay()
+			return
+		}
+		return
+	}
+
+	// Build toolbar buttons
+	tools := []ToolMode{ToolWall, ToolPulse, ToolFrost, ToolMortar, ToolSniper, ToolPing, ToolInspect}
+	for i, tm := range tools {
+		if bottomBtnRect(i).Contains(mx, my) {
+			g.tool = tm
+			return
+		}
+	}
+
+	// Right sidebar buttons
+	if sideReadyRect().Contains(mx, my) {
+		if g.snap.GameOver {
+			g.restartRoom()
+		} else {
+			g.toggleReady()
+		}
+		return
+	}
+	if sideRestartRect().Contains(mx, my) {
+		g.restartRoom()
+		return
+	}
+	if sideForceRect().Contains(mx, my) && !g.snap.GameOver {
+		g.toggleForceLaunch()
+		return
+	}
+	if sideReplayRect().Contains(mx, my) && g.snap.LastCompletedWave > 0 {
+		g.startReplay(g.snap.LastCompletedWave)
+		return
+	}
+	if sideUpgradeRect().Contains(mx, my) && !g.snap.GameOver {
+		g.tryUpgradeSelected()
+		return
+	}
+	if sideRepairRect().Contains(mx, my) && !g.snap.GameOver {
+		g.tryRepairSelected()
+		return
+	}
+	if sideSellRect().Contains(mx, my) && !g.snap.GameOver {
+		g.trySellSelected()
+		return
+	}
+	for i := range quickPingTexts {
+		if sidePingPresetRect(i).Contains(mx, my) {
+			g.pingPresetIdx = i
+			g.tool = ToolPing
+			return
+		}
+	}
+
+	// Grid click
+	if g.hoverTile != nil && !g.snap.GameOver {
+		g.handleGridClick(*g.hoverTile)
+	}
+}
+
+func (g *Game) handleGridClick(c sim.Coord) {
+	board := g.snap.BuildBoard
+
+	// Map Ping tool
+	if g.tool == ToolPing {
+		plan := g.currentPlan()
+		plan.Ping = &sim.MapPing{X: c.X, Y: c.Y, Text: quickPingTexts[g.pingPresetIdx]}
+		g.commitPlan(plan)
+		g.sfx.Play(SfxPing, g.animTick)
+		g.toast("Ping placed: " + plan.Ping.Text)
+		return
+	}
+
+	// Clicking an existing tower selects it (in any mode)
+	if _, hasTower := board.Towers[c]; hasTower {
+		cp := c
+		g.selectedTile = &cp
+		return
+	}
+
+	// Build a tower on empty cell
+	if kind, isBuild := g.tool.TowerKind(); isBuild {
+		spec := sim.TowerSpecs[kind]
+		myGold := board.Gold[g.identity.PubKeyHex]
+		if board.Cells[c.Y][c.X] != sim.CellEmpty {
+			g.sfx.Play(SfxError, g.animTick)
+			g.toast("Tile is occupied")
+			return
+		}
+		if myGold < spec.BaseCost {
+			g.sfx.Play(SfxError, g.animTick)
+			g.toast(fmt.Sprintf("Need %dg (you have %dg)", spec.BaseCost, myGold))
+			return
+		}
+		if ok, _ := board.PreviewBuildPath(c.X, c.Y); !ok {
+			g.sfx.Play(SfxError, g.animTick)
+			g.toast("Cannot seal the last path to Core!")
+			return
+		}
+		plan := g.currentPlan()
+		plan.Actions = append(plan.Actions, sim.Action{
+			Kind:  sim.ActionBuild,
+			X:     c.X,
+			Y:     c.Y,
+			Tower: kind,
+		})
+		plan.Ready = false
+		g.commitPlan(plan)
+		cp := c
+		g.selectedTile = &cp
+		return
+	}
+
+	g.selectedTile = nil
+}
+
+func (g *Game) tryUpgradeSelected() {
+	if g.selectedTile == nil || g.snap == nil || g.snap.GameOver {
+		return
+	}
+	c := *g.selectedTile
+	t, ok := g.snap.BuildBoard.Towers[c]
+	if !ok {
+		return
+	}
+	if t.Owner != g.identity.PubKeyHex {
+		g.sfx.Play(SfxError, g.animTick)
+		g.toast("Only the tower's owner can upgrade it")
+		return
+	}
+	cost := sim.UpgradeCost(t.Kind, t.Level)
+	if cost <= 0 {
+		g.sfx.Play(SfxError, g.animTick)
+		g.toast("Already at max level!")
+		return
+	}
+	myGold := g.snap.BuildBoard.Gold[g.identity.PubKeyHex]
+	if myGold < cost {
+		g.sfx.Play(SfxError, g.animTick)
+		g.toast(fmt.Sprintf("Upgrade needs %dg (you have %dg)", cost, myGold))
+		return
+	}
+	plan := g.currentPlan()
+	plan.Actions = append(plan.Actions, sim.Action{Kind: sim.ActionUpgrade, X: c.X, Y: c.Y})
+	plan.Ready = false
+	g.commitPlan(plan)
+	g.toast(fmt.Sprintf("Upgraded %s to Lv%d!", sim.TowerSpecs[t.Kind].Name, t.Level+1))
+}
+
+func (g *Game) tryRepairSelected() {
+	if g.selectedTile == nil || g.snap == nil || g.snap.GameOver {
+		return
+	}
+	c := *g.selectedTile
+	t, ok := g.snap.BuildBoard.Towers[c]
+	if !ok {
+		return
+	}
+	if t.HP >= t.MaxHP {
+		g.sfx.Play(SfxError, g.animTick)
+		g.toast("Unit is already at 100% HP")
+		return
+	}
+	cost := sim.RepairCost(t.Kind, t.Level)
+	myGold := g.snap.BuildBoard.Gold[g.identity.PubKeyHex]
+	if myGold < cost {
+		g.sfx.Play(SfxError, g.animTick)
+		g.toast(fmt.Sprintf("Repair needs %dg (you have %dg)", cost, myGold))
+		return
+	}
+	plan := g.currentPlan()
+	plan.Actions = append(plan.Actions, sim.Action{Kind: sim.ActionRepair, X: c.X, Y: c.Y})
+	plan.Ready = false
+	g.commitPlan(plan)
+	g.toast(fmt.Sprintf("Repaired %s to 100%% HP (-%dg)", sim.TowerSpecs[t.Kind].Name, cost))
+}
+
+func (g *Game) trySellSelected() {
+	if g.selectedTile == nil || g.snap == nil || g.snap.GameOver {
+		return
+	}
+	c := *g.selectedTile
+	t, ok := g.snap.BuildBoard.Towers[c]
+	if !ok {
+		return
+	}
+	if t.Owner != g.identity.PubKeyHex {
+		g.sfx.Play(SfxError, g.animTick)
+		g.toast("Only the tower's owner can sell it")
+		return
+	}
+	plan := g.currentPlan()
+	plan.Actions = append(plan.Actions, sim.Action{Kind: sim.ActionSell, X: c.X, Y: c.Y})
+	plan.Ready = false
+	g.commitPlan(plan)
+	g.selectedTile = nil
+	g.sfx.Play(SfxSell, g.animTick)
+	g.toast("Sold tower & refunded gold")
+}
+
+func (g *Game) toggleReady() {
+	plan := g.currentPlan()
+	plan.Ready = !plan.Ready
+	if !plan.Ready {
+		plan.ForceLaunch = false
+	}
+	g.commitPlan(plan)
+	if plan.Ready {
+		g.sfx.Play(SfxReady, g.animTick)
+		g.toast("Marked READY for Wave launch!")
+	} else {
+		g.toast("Un-marked Ready")
+	}
+}
+
+func (g *Game) toggleForceLaunch() {
+	plan := g.currentPlan()
+	plan.ForceLaunch = !plan.ForceLaunch
+	if plan.ForceLaunch {
+		plan.Ready = true
+	}
+	g.commitPlan(plan)
+	if plan.ForceLaunch {
+		g.sfx.Play(SfxReady, g.animTick)
+		g.toast("Voted FORCE LAUNCH (bypass AFK peers)")
+	} else {
+		g.toast("Removed Force Launch vote")
+	}
+}

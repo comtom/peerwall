@@ -1,0 +1,6 @@
+peerwall.exe
+neon-bastion.exe
+serve.exe
+web/game.wasm
+web/wasm_exec.js
+contract/target/
