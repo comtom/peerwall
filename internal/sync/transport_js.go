@@ -43,16 +43,25 @@ func (t *BrowserTransport) storageKey() string {
 	return "freenet_td_room_" + t.roomID
 }
 
+func safeBridgeCall(method string, args ...any) js.Value {
+	bridge := js.Global().Get("FreenetTD")
+	if bridge.IsUndefined() || bridge.IsNull() {
+		return js.Undefined()
+	}
+	fn := bridge.Get(method)
+	if fn.IsUndefined() || fn.IsNull() {
+		return js.Undefined()
+	}
+	return bridge.Call(method, args...)
+}
+
 func (t *BrowserTransport) Connect(roomID string, initial *sim.RoomState, onRemote func(*sim.RoomState)) error {
 	t.Close()
 	t.roomID = roomID
 	t.onRemote = onRemote
 
-	// Update URL hash so friends can copy-paste the link to join the exact same room.
-	loc := js.Global().Get("location")
-	if !loc.IsUndefined() {
-		loc.Set("hash", "room="+roomID)
-	}
+	// Update URL hash safely (never throws in sandboxed iframe).
+	safeBridgeCall("safeSetHash", "room="+roomID)
 
 	// 1. Check if the Freenet browser bridge (web/freenet-bridge.js) is active and connected.
 	bridge := js.Global().Get("FreenetTD")
@@ -71,23 +80,18 @@ func (t *BrowserTransport) Connect(roomID string, initial *sim.RoomState, onRemo
 		return nil
 	}
 
-	// 2. Local browser sync (BroadcastChannel + localStorage + storage events)
+	// 2. Local browser sync (BroadcastChannel + localStorage + storage events), all sandbox-safe!
 	t.useFN = false
 	t.mode = "LOCAL MULTI-TAB"
 
-	// Hydrate any previously persisted room state from localStorage.
-	ls := js.Global().Get("localStorage")
-	if !ls.IsUndefined() && !ls.IsNull() {
-		existing := ls.Call("getItem", t.storageKey())
-		if !existing.IsNull() && !existing.IsUndefined() && existing.String() != "" {
-			t.handleIncomingJSON(existing.String())
-		}
+	// Hydrate any previously persisted room state from localStorage safely.
+	if existing := safeBridgeCall("safeLocalGet", t.storageKey()); existing.Type() == js.TypeString && existing.String() != "" {
+		t.handleIncomingJSON(existing.String())
 	}
 
-	// Open BroadcastChannel for instant same-browser multi-tab updates.
-	bcCtor := js.Global().Get("BroadcastChannel")
-	if !bcCtor.IsUndefined() {
-		t.channel = bcCtor.New("freenet_td_" + roomID)
+	// Open BroadcastChannel safely for instant same-browser multi-tab updates.
+	if ch := safeBridgeCall("safeOpenBC", "freenet_td_"+roomID); !ch.IsUndefined() && !ch.IsNull() {
+		t.channel = ch
 		t.msgCb = js.FuncOf(func(_ js.Value, args []js.Value) any {
 			if len(args) < 1 {
 				return nil
@@ -118,18 +122,14 @@ func (t *BrowserTransport) Connect(roomID string, initial *sim.RoomState, onRemo
 	js.Global().Call("addEventListener", "storage", t.storageCb)
 
 	// 3. Auto-attach to cmd/serve's CRDT dev relay (/api/events & /api/crdt) if available!
-	// This makes Normal+Incognito, Chrome+Firefox, and LAN multi-device testing work automatically.
 	t.connectDevRelay(roomID, initial)
 
 	// Gentle 1.5s poll fallback for localStorage / dev relay in case a background tab missed an event.
 	t.pollCb = js.FuncOf(func(_ js.Value, _ []js.Value) any {
 		if t.useRelay {
 			t.fetchRelayState()
-		} else if !ls.IsUndefined() && !ls.IsNull() {
-			existing := ls.Call("getItem", t.storageKey())
-			if !existing.IsNull() && !existing.IsUndefined() && existing.String() != "" {
-				t.handleIncomingJSON(existing.String())
-			}
+		} else if existing := safeBridgeCall("safeLocalGet", t.storageKey()); existing.Type() == js.TypeString && existing.String() != "" {
+			t.handleIncomingJSON(existing.String())
 		}
 		return nil
 	})
@@ -271,25 +271,21 @@ func (t *BrowserTransport) Publish(state *sim.RoomState) error {
 		return nil
 	}
 
-	// Merge with localStorage before saving so concurrent tabs never clobber each other!
-	ls := js.Global().Get("localStorage")
+	// Merge with localStorage safely before saving so concurrent tabs never clobber each other!
 	merged := state
 	hadRemoteData := false
-	if !ls.IsUndefined() && !ls.IsNull() {
-		existing := ls.Call("getItem", t.storageKey())
-		if !existing.IsNull() && !existing.IsUndefined() && existing.String() != "" {
-			var prev sim.RoomState
-			if json.Unmarshal([]byte(existing.String()), &prev) == nil {
-				if !prev.Delta(state.Summarize()).IsEmpty() {
-					hadRemoteData = true
-				}
-				merged = sim.Merge(&prev, state)
+	if existing := safeBridgeCall("safeLocalGet", t.storageKey()); existing.Type() == js.TypeString && existing.String() != "" {
+		var prev sim.RoomState
+		if json.Unmarshal([]byte(existing.String()), &prev) == nil {
+			if !prev.Delta(state.Summarize()).IsEmpty() {
+				hadRemoteData = true
 			}
+			merged = sim.Merge(&prev, state)
 		}
-		if mb, err := json.Marshal(merged); err == nil {
-			str = string(mb)
-			ls.Call("setItem", t.storageKey(), str)
-		}
+	}
+	if mb, err := json.Marshal(merged); err == nil {
+		str = string(mb)
+		safeBridgeCall("safeLocalSet", t.storageKey(), str)
 	}
 
 	if hadRemoteData && t.onRemote != nil {
@@ -358,7 +354,10 @@ type savedTabIdentity struct {
 }
 
 func (s *BrowserIdentityStore) LoadOrCreate(defaultName string) (sim.Identity, string) {
-	winName := js.Global().Get("name").String()
+	winName := ""
+	if v := safeBridgeCall("safeGetWinName"); v.Type() == js.TypeString {
+		winName = v.String()
+	}
 	if strings.HasPrefix(winName, "freenet_td_id:") {
 		var saved savedTabIdentity
 		if json.Unmarshal([]byte(strings.TrimPrefix(winName, "freenet_td_id:")), &saved) == nil {
@@ -383,12 +382,15 @@ func (s *BrowserIdentityStore) LoadOrCreate(defaultName string) (sim.Identity, s
 
 func (s *BrowserIdentityStore) saveTab(privHex, name string) {
 	if b, err := json.Marshal(savedTabIdentity{PrivKey: privHex, Name: name}); err == nil {
-		js.Global().Set("name", "freenet_td_id:"+string(b))
+		safeBridgeCall("safeSetWinName", "freenet_td_id:"+string(b))
 	}
 }
 
 func (s *BrowserIdentityStore) SaveName(name string) {
-	winName := js.Global().Get("name").String()
+	winName := ""
+	if v := safeBridgeCall("safeGetWinName"); v.Type() == js.TypeString {
+		winName = v.String()
+	}
 	if strings.HasPrefix(winName, "freenet_td_id:") {
 		var saved savedTabIdentity
 		if json.Unmarshal([]byte(strings.TrimPrefix(winName, "freenet_td_id:")), &saved) == nil {

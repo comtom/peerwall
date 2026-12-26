@@ -94,7 +94,11 @@ async function tryAutoConnect() {
   }
 
   const params = new URLSearchParams(window.location.search);
-  const authToken = params.get("authToken") || undefined;
+  // IMPORTANT: Pass "" (NOT undefined) when no explicit authToken query param is present!
+  // Inside Freenet's opaque-origin sandboxed iframe (sandbox without allow-same-origin),
+  // passing undefined causes freenet-stdlib to read `document.cookie`, which throws SecurityError.
+  // Passing "" skips document.cookie cleanly; Freenet's parent shell injects the real authToken.
+  const authToken = params.get("authToken") || "";
 
   return new Promise((resolve) => {
     let settled = false;
@@ -185,9 +189,12 @@ async function subscribe(roomId, initialJson, onUpdate) {
   };
   console.info(`[PEERWALL/Freenet] Joining room '${roomId}' -> contract ${keyStr}`);
 
-  // 1. Try GET + SUBSCRIBE for an existing room contract first
+  // 1. Try GET + SUBSCRIBE for an existing room contract first (with fast 5s timeout so new rooms create quickly!)
   try {
-    const getResp = await api.get(new GetRequest(key, false, true, false));
+    const getResp = await Promise.race([
+      api.get(new GetRequest(key, false, true, false)),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("GET timeout")), 5000)),
+    ]);
     if (getResp && getResp.state && getResp.state.length > 0) {
       deliverStateBytes(getResp.state);
     }
@@ -201,7 +208,7 @@ async function subscribe(roomId, initialJson, onUpdate) {
     }
     return;
   } catch (err) {
-    console.info("[PEERWALL/Freenet] Room not found on network yet, creating via PUT...", err?.message || err);
+    console.info("[PEERWALL/Freenet] Room not found yet, creating via PUT...", err?.message || err);
   }
 
   // 2. Room doesn't exist yet -> PUT contract + initial signed RoomState & subscribe!
@@ -255,10 +262,42 @@ function publish(roomId, stateJson) {
   sendUpdate(activeRoom.key, stateJson);
 }
 
+// Safe sandbox-proof helpers so Go WASM never hits an uncaught SecurityError
+// inside an opaque-origin iframe (where localStorage / BroadcastChannel throw).
+function safeLocalGet(k) {
+  try { return window.localStorage ? window.localStorage.getItem(k) || "" : ""; } catch (_) { return ""; }
+}
+function safeLocalSet(k, v) {
+  try { if (window.localStorage) window.localStorage.setItem(k, v); } catch (_) {}
+}
+function safeSetHash(h) {
+  try { if (window.location) window.location.hash = h; } catch (_) {}
+}
+function safeOpenBC(name) {
+  try { return typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(name) : null; } catch (_) { return null; }
+}
+function safeGetWinName() {
+  try { return window.name || ""; } catch (_) { return ""; }
+}
+function safeSetWinName(v) {
+  try { window.name = v; } catch (_) {}
+}
+
 window.FreenetTD = {
   tryAutoConnect,
   isConnected: () => connected,
-  subscribe,
+  subscribe: (roomId, initialJson, onUpdate) => {
+    // Fire async cleanly so Go's syscall/js never sees a rejected synchronous throw
+    subscribe(roomId, initialJson, onUpdate).catch((err) => {
+      console.error("[PEERWALL/Freenet] subscribe error:", err);
+    });
+  },
   publish,
   getRoomContractKey: () => (activeRoom ? activeRoom.keyStr : ""),
+  safeLocalGet,
+  safeLocalSet,
+  safeSetHash,
+  safeOpenBC,
+  safeGetWinName,
+  safeSetWinName,
 };
