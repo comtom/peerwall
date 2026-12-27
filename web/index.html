@@ -50,9 +50,34 @@
     }
     @keyframes spin { to { transform: rotate(360deg); } }
     #status { font-size: 13px; color: #8cb2db; letter-spacing: 0.04em; }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      clip-path: inset(50%);
+      border: 0;
+      pointer-events: none;
+    }
   </style>
 </head>
 <body>
+  <main class="sr-only">
+    <h1>PEERWALL — Async Co-op Tower Defense on Freenet</h1>
+    <p>
+      PEERWALL is a serverless 2D retro-neon co-op mazing tower defense game built with Go, Ebitengine WebAssembly, and a peer-to-peer Rust CRDT smart contract on Freenet—requiring no central server.
+    </p>
+    <p>
+      Up to 5 players can drop in asynchronously on any shared Room ID, build cyber-walls to shape the enemy maze, deploy and upgrade Pulse, Frost, Mortar, and Sniper turrets, repair damaged teammate structures, place tactical map pings, and defend the Fortress Core against smart flanking enemies, EMP Disruptors, shielded Brutes, and Dreadnought Bosses.
+    </p>
+    <p>
+      Controls: keys 1 to 5 select Wall, Pulse, Frost, Mortar, and Sniper; left-click builds or selects; right-click or Escape inspects; U upgrades; R repairs; X sells; P places a map ping; Space toggles Ready or cycles replay speed; M mutes audio.
+    </p>
+  </main>
+
   <div id="loading">
     <img src="peerwall-logo.png" alt="PEERWALL" />
     <div class="spinner"></div>
