@@ -386,6 +386,10 @@ func (s *BrowserIdentityStore) saveTab(privHex, name string) {
 	}
 }
 
+func (s *BrowserIdentityStore) SaveIdentity(id sim.Identity, name string) {
+	s.saveTab(id.PrivKeyHex, name)
+}
+
 func (s *BrowserIdentityStore) SaveName(name string) {
 	winName := ""
 	if v := safeBridgeCall("safeGetWinName"); v.Type() == js.TypeString {

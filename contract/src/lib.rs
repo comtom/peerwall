@@ -107,6 +107,10 @@ pub struct MapPing {
     pub text: String,
 }
 
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
 /// Per-player identity and room metadata (LWW register keyed by `pub_key`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerInfo {
@@ -118,6 +122,8 @@ pub struct PlayerInfo {
     pub color_idx: i64,
     #[serde(default)]
     pub joined_wave: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub kicked_wave: i64,
     #[serde(default)]
     pub seq: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -134,6 +140,8 @@ impl PlayerInfo {
             name: &'a str,
             color_idx: i64,
             joined_wave: i64,
+            #[serde(skip_serializing_if = "is_zero_i64")]
+            kicked_wave: i64,
             seq: u64,
         }
 
@@ -143,6 +151,7 @@ impl PlayerInfo {
             name: &self.name,
             color_idx: self.color_idx,
             joined_wave: self.joined_wave,
+            kicked_wave: self.kicked_wave,
             seq: self.seq,
         };
         let bytes = serde_json::to_vec(&canon).unwrap_or_default();
@@ -412,20 +421,31 @@ fn trim_players_to_cap(state: &mut RoomState) {
     } else {
         state.max_players as usize
     };
-    if state.players.len() <= cap_n {
+    let mut active: Vec<PlayerInfo> = state
+        .players
+        .values()
+        .filter(|p| p.kicked_wave == 0)
+        .cloned()
+        .collect();
+    if active.len() <= cap_n {
         return;
     }
-    let mut list: Vec<PlayerInfo> = state.players.values().cloned().collect();
-    list.sort_by(|a, b| {
+    active.sort_by(|a, b| {
         a.joined_wave
             .cmp(&b.joined_wave)
             .then_with(|| a.pub_key.cmp(&b.pub_key))
     });
-    list.truncate(cap_n);
-    state.players = list
-        .into_iter()
-        .map(|p| (p.pub_key.clone(), p))
+    active.truncate(cap_n);
+    let mut trimmed: BTreeMap<String, PlayerInfo> = state
+        .players
+        .iter()
+        .filter(|(_, p)| p.kicked_wave > 0)
+        .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    for p in active {
+        trimmed.insert(p.pub_key.clone(), p);
+    }
+    state.players = trimmed;
 }
 
 /// Perform a provably commutative, associative, and idempotent CRDT join of two `RoomState`s.
@@ -559,11 +579,15 @@ pub fn validate_room_state(
     } else {
         state.max_players as usize
     };
-    if state.players.len() > cap_n {
+    let active_count = state
+        .players
+        .values()
+        .filter(|p| p.kicked_wave == 0)
+        .count();
+    if active_count > cap_n {
         return Err(format!(
-            "player count {} exceeds max_players {}",
-            state.players.len(),
-            cap_n
+            "active player count {} exceeds max_players {}",
+            active_count, cap_n
         ));
     }
 
@@ -572,6 +596,12 @@ pub fn validate_room_state(
             return Err(format!(
                 "player map key {:?} does not match pub_key {:?}",
                 pk, player.pub_key
+            ));
+        }
+        if player.kicked_wave < 0 {
+            return Err(format!(
+                "invalid negative kicked_wave {} for player {pk}",
+                player.kicked_wave
             ));
         }
         if !verify_player_info(&state.room_id, player) {
@@ -840,6 +870,7 @@ mod tests {
                 name: name.to_owned(),
                 color_idx,
                 joined_wave: 1,
+                kicked_wave: 0,
                 seq: 1,
                 sig: String::new(),
             },
@@ -1033,6 +1064,7 @@ mod tests {
                     name: format!("P{i}"),
                     color_idx: i as i64,
                     joined_wave,
+                    kicked_wave: 0,
                     seq: 1,
                     sig: String::new(),
                 },
@@ -1094,6 +1126,7 @@ mod tests {
                 name: "Alice <A&B>".to_owned(),
                 color_idx: 2,
                 joined_wave: 1,
+                kicked_wave: 0,
                 seq: 3,
                 sig: String::new(),
             },
@@ -1325,5 +1358,82 @@ mod tests {
             ))],
         );
         assert!(bad_update.is_err());
+    }
+
+    #[test]
+    fn test_kicked_wave_validation_and_active_cap() {
+        let room_id = "kick-contract-room";
+        let seed = seed_from_string(room_id);
+        let id_a = TestIdentity::from_seed(31);
+        let id_b = TestIdentity::from_seed(32);
+        let id_c = TestIdentity::from_seed(33);
+
+        let mut state = RoomState::new(room_id, seed);
+        state.max_players = 2;
+
+        // Player A kicked on wave 2; Players B and C are active (2 active <= max_players 2).
+        let p_a = id_a.sign_player(
+            room_id,
+            PlayerInfo {
+                pub_key: id_a.pub_key_hex.clone(),
+                name: "Alice".to_owned(),
+                color_idx: 0,
+                joined_wave: 1,
+                kicked_wave: 2,
+                seq: 2,
+                sig: String::new(),
+            },
+        );
+        let p_b = id_b.sign_player(
+            room_id,
+            PlayerInfo {
+                pub_key: id_b.pub_key_hex.clone(),
+                name: "Bob".to_owned(),
+                color_idx: 1,
+                joined_wave: 1,
+                kicked_wave: 0,
+                seq: 1,
+                sig: String::new(),
+            },
+        );
+        let p_c = id_c.sign_player(
+            room_id,
+            PlayerInfo {
+                pub_key: id_c.pub_key_hex.clone(),
+                name: "Cara".to_owned(),
+                color_idx: 0,
+                joined_wave: 2,
+                kicked_wave: 0,
+                seq: 1,
+                sig: String::new(),
+            },
+        );
+        state.players.insert(p_a.pub_key.clone(), p_a.clone());
+        state.players.insert(p_b.pub_key.clone(), p_b);
+        state.players.insert(p_c.pub_key.clone(), p_c);
+
+        assert_eq!(validate_room_state(&state, Some(room_id)), Ok(()));
+        assert!(
+            String::from_utf8(p_a.signing_payload(room_id))
+                .unwrap()
+                .contains(r#""kicked_wave":2"#)
+        );
+
+        // Negative kicked_wave must be rejected.
+        let mut bad_state = state.clone();
+        let p_bad = id_a.sign_player(
+            room_id,
+            PlayerInfo {
+                pub_key: id_a.pub_key_hex.clone(),
+                name: "Alice".to_owned(),
+                color_idx: 0,
+                joined_wave: 1,
+                kicked_wave: -1,
+                seq: 3,
+                sig: String::new(),
+            },
+        );
+        bad_state.players.insert(p_bad.pub_key.clone(), p_bad);
+        assert!(validate_room_state(&bad_state, Some(room_id)).is_err());
     }
 }

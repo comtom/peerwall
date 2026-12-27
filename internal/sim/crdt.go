@@ -137,22 +137,29 @@ func trimPlayersToCap(r *RoomState) {
 	if capN <= 0 {
 		capN = MaxPlayers
 	}
-	if len(r.Players) <= capN {
+	active := make([]PlayerInfo, 0, len(r.Players))
+	for _, p := range r.Players {
+		if p.KickedWave == 0 {
+			active = append(active, p)
+		}
+	}
+	if len(active) <= capN {
 		return
 	}
-	list := make([]PlayerInfo, 0, len(r.Players))
-	for _, p := range r.Players {
-		list = append(list, p)
-	}
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].JoinedWave != list[j].JoinedWave {
-			return list[i].JoinedWave < list[j].JoinedWave
+	sort.Slice(active, func(i, j int) bool {
+		if active[i].JoinedWave != active[j].JoinedWave {
+			return active[i].JoinedWave < active[j].JoinedWave
 		}
-		return list[i].PubKey < list[j].PubKey
+		return active[i].PubKey < active[j].PubKey
 	})
-	trimmed := make(map[string]PlayerInfo, capN)
+	trimmed := make(map[string]PlayerInfo, len(r.Players))
+	for _, p := range r.Players {
+		if p.KickedWave > 0 {
+			trimmed[p.PubKey] = p
+		}
+	}
 	for i := 0; i < capN; i++ {
-		trimmed[list[i].PubKey] = list[i]
+		trimmed[active[i].PubKey] = active[i]
 	}
 	r.Players = trimmed
 }
@@ -243,7 +250,7 @@ func (r *RoomState) IsEmpty() bool {
 func (r *RoomState) ActivePlayers(wave int) []PlayerInfo {
 	var res []PlayerInfo
 	for _, p := range r.Players {
-		if p.JoinedWave <= wave {
+		if p.JoinedWave <= wave && (p.KickedWave == 0 || wave < p.KickedWave) {
 			res = append(res, p)
 		}
 	}
@@ -302,10 +309,15 @@ func (r *RoomState) WaveLaunchInfo(wave int) WaveLaunchStatus {
 	return st
 }
 
-// NextAvailableColor picks the lowest unused color index 0..MaxPlayers-1.
+// NextAvailableColor picks the lowest unused color index 0..MaxPlayers-1 among active players.
 func (r *RoomState) NextAvailableColor() int {
 	used := make([]bool, MaxPlayers)
+	activeCount := 0
 	for _, p := range r.Players {
+		if p.KickedWave > 0 {
+			continue
+		}
+		activeCount++
 		if p.ColorIdx >= 0 && p.ColorIdx < MaxPlayers {
 			used[p.ColorIdx] = true
 		}
@@ -315,5 +327,5 @@ func (r *RoomState) NextAvailableColor() int {
 			return i
 		}
 	}
-	return len(r.Players) % MaxPlayers
+	return activeCount % MaxPlayers
 }

@@ -316,6 +316,7 @@ type PlayerInfo struct {
 	Name       string `json:"name"`
 	ColorIdx   int    `json:"color_idx"`
 	JoinedWave int    `json:"joined_wave"`
+	KickedWave int    `json:"kicked_wave,omitempty"`
 	Seq        uint64 `json:"seq"`
 	Sig        string `json:"sig,omitempty"`
 }
@@ -418,6 +419,7 @@ func (p PlayerInfo) SigningPayload(roomID string) []byte {
 		Name       string `json:"name"`
 		ColorIdx   int    `json:"color_idx"`
 		JoinedWave int    `json:"joined_wave"`
+		KickedWave int    `json:"kicked_wave,omitempty"`
 		Seq        uint64 `json:"seq"`
 	}{
 		RoomID:     roomID,
@@ -425,6 +427,7 @@ func (p PlayerInfo) SigningPayload(roomID string) []byte {
 		Name:       p.Name,
 		ColorIdx:   p.ColorIdx,
 		JoinedWave: p.JoinedWave,
+		KickedWave: p.KickedWave,
 		Seq:        p.Seq,
 	}
 	b, _ := json.Marshal(canon)

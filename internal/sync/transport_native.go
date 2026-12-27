@@ -181,6 +181,10 @@ func (s *NativeIdentityStore) LoadOrCreate(defaultName string) (sim.Identity, st
 	return id, name
 }
 
+func (s *NativeIdentityStore) SaveIdentity(_ sim.Identity, name string) {
+	s.name = name
+}
+
 func (s *NativeIdentityStore) SaveName(name string) {
 	s.name = name
 }

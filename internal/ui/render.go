@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"math"
 	"sort"
+	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
@@ -78,6 +79,16 @@ func (g *Game) drawLobby(screen *ebiten.Image) {
 
 	drawGlowOrb(screen, 600, 178, 170, ColSpawn, 0.22)
 	drawGlowOrb(screen, 600, 178, 125, PlayerColor(g.colorChoice), 0.2)
+
+	if g.kickedMsg != "" {
+		pulse := float32(0.5 + 0.5*math.Sin(float64(g.animTick)*0.12))
+		banner := rect{X: 300, Y: 24, W: 600, H: 58}
+		drawGlowOrb(screen, banner.X+banner.W/2, banner.Y+banner.H/2, 220, ColBlocked, 0.16+pulse*0.14)
+		drawCyberBox(screen, banner, rgba(48, 10, 18, 245), ColBlocked, rgba(255, 165, 175, 245))
+		ebitenutil.DebugPrintAt(screen, "!! KICKED FROM ROOM !!", 534, 34)
+		msgX := int(banner.X) + (int(banner.W)-len(g.kickedMsg)*6)/2
+		ebitenutil.DebugPrintAt(screen, g.kickedMsg, msgX, 56)
+	}
 
 	card := rect{X: 350, Y: 102, W: 500, H: 528}
 	drawCyberBox(screen, card, rgba(12, 17, 30, 244), ColBorder, PlayerColor(g.colorChoice))
@@ -543,19 +554,56 @@ func (g *Game) drawSidebar(screen *ebiten.Image) {
 		drawGlowOrb(screen, rr.X+rr.W/2, rr.Y+rr.H/2, rr.W*0.48, ColBlocked, 0.22+pulse*0.25)
 		drawCyberButton(screen, rr, "  >> RESTART ROOM <<", ColBlocked, true, rr.Contains(mx, my), false)
 	} else {
-		// Subtle pulse nudge if teammates are already Ready and waiting for you!
-		readyCol := ColGood
-		if !plan.Ready && st.ActiveCount > 1 && st.ReadyCount == st.ActiveCount-1 && !g.replaying {
-			pulse := float32(0.5 + 0.5*math.Sin(float64(g.animTick)*0.14))
-			rr := sideReadyRect()
-			drawGlowOrb(screen, rr.X+rr.W/2, rr.Y+rr.H/2, rr.W*0.42, ColGood, 0.12+pulse*0.18)
+		rr := sideReadyRect()
+		myGold := g.snap.BuildBoard.Gold[g.identity.PubKeyHex]
+		flashReady, urgentForce := readyButtonFlash(myGold, plan, st, g.replaying, g.snap.GameOver)
+
+		idleRem := -1
+		if !plan.Ready && (!g.replaying || g.showWaveSummary) {
+			rem := InactivityAutoReadyTimeout - g.inactivityElapsed(time.Now())
+			if rem < 0 {
+				rem = 0
+			}
+			idleRem = int(math.Ceil(rem.Seconds()))
+			if idleRem <= 15 {
+				flashReady = true
+			}
 		}
 
+		readyCol := ColGood
 		readyLabel := fmt.Sprintf("READY  (%d/%d)", st.ReadyCount, st.ActiveCount)
 		if plan.Ready {
 			readyLabel = fmt.Sprintf("READY! (%d/%d)", st.ReadyCount, st.ActiveCount)
 		}
-		drawCyberButton(screen, sideReadyRect(), readyLabel, readyCol, plan.Ready, sideReadyRect().Contains(mx, my), g.replaying)
+
+		active := plan.Ready
+		var flash float32
+		if flashReady {
+			if urgentForce {
+				readyCol = ColWarn
+				readyLabel = fmt.Sprintf("! READY NOW (%d/%d) !", st.ReadyCount, st.ActiveCount)
+			} else if idleRem >= 0 && idleRem <= 15 {
+				readyCol = ColWarn
+				readyLabel = fmt.Sprintf("READY (%d/%d) [%ds]", st.ReadyCount, st.ActiveCount, idleRem)
+			} else {
+				readyLabel = fmt.Sprintf(" >> READY (%d/%d) <<", st.ReadyCount, st.ActiveCount)
+			}
+			// Brisk, unmistakable neon flash (~2 Hz at 60 fps) so players don't forget to press READY!
+			flash = float32(0.5 + 0.5*math.Sin(float64(g.animTick)*0.22))
+			drawGlowOrb(screen, rr.X+rr.W/2, rr.Y+rr.H/2, rr.W*0.48, readyCol, 0.16+flash*0.36)
+			if flash > 0.45 {
+				active = true
+			}
+		}
+
+		drawCyberButton(screen, rr, readyLabel, readyCol, active, rr.Contains(mx, my), g.replaying)
+		if flashReady {
+			// Bright neon perimeter pulse on top of the button frame (keeping label text crisp)
+			vector.StrokeRect(screen, rr.X-1, rr.Y-1, rr.W+2, rr.H+2, 2.4, withAlpha(readyCol, uint8(110+flash*145)), false)
+			if flash > 0.65 {
+				vector.StrokeRect(screen, rr.X, rr.Y, rr.W, rr.H, 1.2, rgba(255, 255, 255, uint8((flash-0.65)*600)), false)
+			}
+		}
 	}
 
 	forceLabel := fmt.Sprintf("FORCE LAUNCH (%d/%d)", st.ForceCount, st.ForceNeeded)
@@ -653,7 +701,9 @@ func (g *Game) drawSidebar(screen *ebiten.Image) {
 	}
 	vector.StrokeLine(screen, SideX+8, 590, SideX+SideW-8, 590, 1, ColBorder, false)
 	ebitenutil.DebugPrintAt(screen, fmt.Sprintf("MAZE LEN: %d", len(board.Preview)), SideX+12, 598)
-	if damagedCnt > 0 {
+	if g.autoReadyCount > 0 {
+		ebitenutil.DebugPrintAt(screen, fmt.Sprintf("AUTO-READY: %d/%d (3=KICK)", g.autoReadyCount, MaxAutoReadyBeforeKick), SideX+12, 616)
+	} else if damagedCnt > 0 {
 		ebitenutil.DebugPrintAt(screen, fmt.Sprintf("DAMAGED: %d ([R] Repair)", damagedCnt), SideX+12, 616)
 	} else {
 		ebitenutil.DebugPrintAt(screen, "1-5:Build  R:Repair  M:SFX", SideX+12, 616)
@@ -877,4 +927,37 @@ func (g *Game) drawWaveSummaryModal(screen *ebiten.Image) {
 	mx, my := ebiten.CursorPosition()
 	drawCyberButton(screen, summaryContinueRect(), fmt.Sprintf("  BUILD WAVE %d ->", g.snap.CurrentWave), accent, true, summaryContinueRect().Contains(mx, my), false)
 	drawCyberButton(screen, summaryReplayRect(), "    WATCH AGAIN", ColSpawn, false, summaryReplayRect().Contains(mx, my), false)
+}
+
+// cheapestUnitCost returns the lowest build cost among all tower/wall units.
+func cheapestUnitCost() int {
+	minCost := 0
+	for _, kind := range sim.AllTowerKinds {
+		cost := sim.TowerSpecs[kind].BaseCost
+		if cost > 0 && (minCost == 0 || cost < minCost) {
+			minCost = cost
+		}
+	}
+	return minCost
+}
+
+// readyButtonFlash reports whether the READY button should flash for the local player,
+// and whether it is an urgent Force Launch nudge from another player.
+func readyButtonFlash(myGold int, plan sim.PlayerWavePlan, st sim.WaveLaunchStatus, replaying, gameOver bool) (flash bool, urgentForce bool) {
+	if gameOver || replaying || plan.Ready {
+		return false, false
+	}
+	// Another player voted Force Launch -> flash urgently for all remaining un-ready players.
+	if !plan.ForceLaunch && st.ForceCount > 0 {
+		return true, true
+	}
+	// Local player does not have enough gold to buy even the cheapest unit -> flash READY.
+	if myGold < cheapestUnitCost() {
+		return true, false
+	}
+	// All other active teammates are already Ready and waiting on the local player.
+	if st.ActiveCount > 1 && st.ReadyCount == st.ActiveCount-1 {
+		return true, false
+	}
+	return false, false
 }

@@ -19,6 +19,7 @@ type Transport interface {
 // LocalIdentityStore persists a player's Ed25519 keypair and display name per tab/session.
 type LocalIdentityStore interface {
 	LoadOrCreate(defaultName string) (sim.Identity, string)
+	SaveIdentity(id sim.Identity, name string)
 	SaveName(name string)
 	InitialRoomID() string
 }

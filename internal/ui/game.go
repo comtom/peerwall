@@ -4,12 +4,22 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 
 	"freenet-td/internal/sim"
 	fsync "freenet-td/internal/sync"
+)
+
+const (
+	// InactivityAutoReadyTimeout is how long an un-ready player can remain unresponsive
+	// before being automatically marked Ready for the current wave.
+	InactivityAutoReadyTimeout = 60 * time.Second
+	// MaxAutoReadyBeforeKick is how many times a player is auto-readied before being
+	// kicked from the room for inactivity.
+	MaxAutoReadyBeforeKick = 3
 )
 
 type ToolMode int
@@ -59,6 +69,15 @@ type Game struct {
 	roomInput   string
 	colorChoice int
 	focusField  int // 0=name, 1=room
+	kickedMsg   string
+
+	// Inactivity auto-ready & kick tracking
+	lastActiveAt   time.Time
+	buildPhaseAt   time.Time
+	idleWave       int
+	lastCursorX    int
+	lastCursorY    int
+	autoReadyCount int
 
 	// Synchronized CRDT Room state
 	room *sim.RoomState
@@ -98,21 +117,24 @@ func NewGame() *Game {
 	store := fsync.NewIdentityStore()
 	id, defaultName := store.LoadOrCreate("")
 	roomID := store.InitialRoomID()
+	now := time.Now()
 
 	return &Game{
-		transport:   fsync.NewTransport(),
-		idStore:     store,
-		identity:    id,
-		inLobby:     true,
-		nameInput:   defaultName,
-		roomInput:   roomID,
-		colorChoice: 0,
-		focusField:  0,
-		tool:        ToolWall,
-		replaySpeed: 2,
-		replayAlpha: 1.0,
-		fx:          NewFXManager(),
-		sfx:         NewSFXEngine(),
+		transport:    fsync.NewTransport(),
+		idStore:      store,
+		identity:     id,
+		inLobby:      true,
+		nameInput:    defaultName,
+		roomInput:    roomID,
+		colorChoice:  0,
+		focusField:   0,
+		lastActiveAt: now,
+		buildPhaseAt: now,
+		tool:         ToolWall,
+		replaySpeed:  2,
+		replayAlpha:  1.0,
+		fx:           NewFXManager(),
+		sfx:          NewSFXEngine(),
 	}
 }
 
@@ -150,6 +172,13 @@ func (g *Game) joinRoom() {
 	g.snap = sim.ReduceRoomState(g.room)
 	g.lastSeenWave = g.snap.LastCompletedWave
 	g.inLobby = false
+	g.kickedMsg = ""
+	g.autoReadyCount = 0
+	now := time.Now()
+	g.lastActiveAt = now
+	g.buildPhaseAt = now
+	g.idleWave = g.snap.CurrentWave
+	g.lastCursorX, g.lastCursorY = ebiten.CursorPosition()
 
 	_ = g.transport.Connect(roomID, g.room, func(remote *sim.RoomState) {
 		g.mu.Lock()
@@ -181,6 +210,7 @@ func (g *Game) Update() error {
 	g.updateHover()
 	g.handleHotkeys()
 	g.handleClicks()
+	g.trackInactivity(time.Now())
 
 	if g.replaying && g.replayRunner != nil {
 		// Game runs at 60fps; sim is 30 ticks/sec.
@@ -285,6 +315,13 @@ func (g *Game) drainRemoteUpdates() {
 	g.pendingRemote = nil
 	g.mu.Unlock()
 
+	prevKicked := make(map[string]bool, len(g.room.Players))
+	for pk, p := range g.room.Players {
+		if p.KickedWave > 0 {
+			prevKicked[pk] = true
+		}
+	}
+
 	changed := false
 	needsReply := false
 	restarted := false
@@ -318,8 +355,19 @@ func (g *Game) drainRemoteUpdates() {
 		g.lastSeenWave = 0
 		g.selectedTile = nil
 		g.dismissedDefeat = false
+		g.autoReadyCount = 0
+		now := time.Now()
+		g.lastActiveAt = now
+		g.buildPhaseAt = now
+		g.idleWave = 1
 		g.sfx.Play(SfxReady, g.animTick)
 		g.toast(fmt.Sprintf("Room restarted! Fresh map (Run #%d)", g.room.Epoch+1))
+	} else {
+		for pk, p := range g.room.Players {
+			if pk != g.identity.PubKeyHex && p.KickedWave > 0 && !prevKicked[pk] {
+				g.toast(fmt.Sprintf("%s was kicked because of inactivity", p.Name))
+			}
+		}
 	}
 
 	// Ensure our player info is in the merged room with a valid JoinedWave and non-clashing color if we just joined an ongoing/restarted game.
@@ -374,7 +422,7 @@ func (g *Game) drainRemoteUpdates() {
 func (g *Game) pickNonConflictingColor(myKey string, preferred int) int {
 	used := make([]bool, sim.MaxPlayers)
 	for pk, p := range g.room.Players {
-		if pk == myKey {
+		if pk == myKey || p.KickedWave > 0 {
 			continue
 		}
 		if p.ColorIdx >= 0 && p.ColorIdx < sim.MaxPlayers {
@@ -481,11 +529,136 @@ func (g *Game) restartRoom() {
 	g.lastSeenWave = 0
 	g.selectedTile = nil
 	g.dismissedDefeat = false
+	g.autoReadyCount = 0
+	now := time.Now()
+	g.lastActiveAt = now
+	g.buildPhaseAt = now
+	g.idleWave = 1
 	g.stopReplay()
 	g.snap = sim.ReduceRoomState(g.room)
 	_ = g.transport.Publish(g.room)
 	g.sfx.Play(SfxReady, g.animTick)
 	g.toast(fmt.Sprintf("ROOM RESTARTED! New fortress (Run #%d)", nextEpoch+1))
+}
+
+// trackInactivity records local input activity and triggers auto-ready / inactivity kick.
+func (g *Game) trackInactivity(now time.Time) {
+	if g.inLobby || g.room == nil || g.snap == nil {
+		return
+	}
+	mx, my := ebiten.CursorPosition()
+	if mx != g.lastCursorX || my != g.lastCursorY {
+		g.lastCursorX = mx
+		g.lastCursorY = my
+		g.lastActiveAt = now
+	}
+	if len(inpututil.AppendJustPressedKeys(nil)) > 0 ||
+		inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) ||
+		inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonRight) ||
+		inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonMiddle) {
+		g.lastActiveAt = now
+	}
+	// Pause inactivity clock while combat replay is actively playing (not paused on summary modal).
+	if g.replaying && !g.showWaveSummary {
+		g.buildPhaseAt = now
+		return
+	}
+	if g.snap.CurrentWave != g.idleWave {
+		g.idleWave = g.snap.CurrentWave
+		g.buildPhaseAt = now
+	}
+	g.checkInactivity(now)
+}
+
+func (g *Game) inactivityElapsed(now time.Time) time.Duration {
+	ref := g.lastActiveAt
+	if g.buildPhaseAt.After(ref) {
+		ref = g.buildPhaseAt
+	}
+	if ref.IsZero() || !now.After(ref) {
+		return 0
+	}
+	return now.Sub(ref)
+}
+
+func (g *Game) checkInactivity(now time.Time) {
+	if g.inLobby || g.room == nil || g.snap == nil || g.snap.GameOver {
+		return
+	}
+	if g.replaying && !g.showWaveSummary {
+		return
+	}
+	plan := g.currentPlan()
+	if plan.Ready {
+		return
+	}
+	if g.inactivityElapsed(now) < InactivityAutoReadyTimeout {
+		return
+	}
+
+	g.autoReadyCount++
+	if g.autoReadyCount >= MaxAutoReadyBeforeKick {
+		g.kickSelfForInactivity()
+		return
+	}
+
+	if g.replaying && g.showWaveSummary {
+		g.stopReplay()
+	}
+	plan.Ready = true
+	g.commitPlan(plan)
+	g.lastActiveAt = now
+	g.buildPhaseAt = now
+	if g.sfx != nil {
+		g.sfx.Play(SfxReady, g.animTick)
+	}
+	if g.autoReadyCount == MaxAutoReadyBeforeKick-1 {
+		g.toast(fmt.Sprintf("Auto-READY due to inactivity (%d/%d — next kicks!)", g.autoReadyCount, MaxAutoReadyBeforeKick))
+	} else {
+		g.toast(fmt.Sprintf("Auto-READY due to inactivity (%d/%d)", g.autoReadyCount, MaxAutoReadyBeforeKick))
+	}
+}
+
+func (g *Game) kickSelfForInactivity() {
+	if g.room != nil && g.snap != nil {
+		me, ok := g.room.Players[g.identity.PubKeyHex]
+		if !ok {
+			me = sim.PlayerInfo{
+				PubKey:     g.identity.PubKeyHex,
+				Name:       g.nameInput,
+				ColorIdx:   g.colorChoice,
+				JoinedWave: g.snap.CurrentWave,
+			}
+		}
+		me.KickedWave = g.snap.CurrentWave
+		me.Seq++
+		me.Sign(g.room.RoomID, g.identity)
+		g.room.Players[me.PubKey] = me
+		if g.transport != nil {
+			_ = g.transport.Publish(g.room)
+		}
+	}
+	if g.transport != nil {
+		_ = g.transport.Close()
+	}
+
+	// Rotate local keypair so rejoining the same room later drops in cleanly without
+	// colliding with the kicked tombstone from earlier waves.
+	g.identity = sim.GenerateIdentity()
+	if g.idStore != nil {
+		g.idStore.SaveIdentity(g.identity, g.nameInput)
+	}
+
+	g.stopReplay()
+	g.selectedTile = nil
+	g.hoverTile = nil
+	g.dismissedDefeat = false
+	g.autoReadyCount = 0
+	g.inLobby = true
+	g.kickedMsg = "You were kicked from the room because of inactivity."
+	if g.sfx != nil {
+		g.sfx.Play(SfxError, g.animTick)
+	}
 }
 
 func (g *Game) currentPlan() sim.PlayerWavePlan {

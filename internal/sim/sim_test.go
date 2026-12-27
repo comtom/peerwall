@@ -333,5 +333,56 @@ func TestEpochRoomRestartCRDT(t *testing.T) {
 	}
 }
 
+func TestPlayerKickedWaveCRDT(t *testing.T) {
+	roomID := "kick-room"
+	idA := GenerateIdentity()
+	idB := GenerateIdentity()
+
+	room := NewRoomState(roomID, 55)
+	pA := PlayerInfo{PubKey: idA.PubKeyHex, Name: "Alice", ColorIdx: 0, JoinedWave: 1, Seq: 1}
+	pA.Sign(roomID, idA)
+	pB := PlayerInfo{PubKey: idB.PubKeyHex, Name: "Bob", ColorIdx: 1, JoinedWave: 1, Seq: 1}
+	pB.Sign(roomID, idB)
+	room.Players[pA.PubKey] = pA
+	room.Players[pB.PubKey] = pB
+
+	// Both players ready wave 1 -> advances to wave 2.
+	wpA := PlayerWavePlan{PubKey: idA.PubKeyHex, Wave: 1, Rev: 1, Ready: true, Actions: []Action{{Kind: ActionBuild, X: 18, Y: 5, Tower: TowerPulse}}}
+	wpA.Sign(roomID, idA)
+	wpB := PlayerWavePlan{PubKey: idB.PubKeyHex, Wave: 1, Rev: 1, Ready: true, Actions: []Action{{Kind: ActionBuild, X: 18, Y: 8, Tower: TowerPulse}}}
+	wpB.Sign(roomID, idB)
+	room.Waves[1] = map[string]PlayerWavePlan{idA.PubKeyHex: wpA, idB.PubKeyHex: wpB}
+
+	// Bob gets kicked for inactivity on Wave 2.
+	kickedUpdate := NewRoomState(roomID, 55)
+	pBKicked := pB
+	pBKicked.KickedWave = 2
+	pBKicked.Seq = 2
+	pBKicked.Sign(roomID, idB)
+	if !pBKicked.Verify(roomID) {
+		t.Fatalf("kicked PlayerInfo signature failed verification")
+	}
+	kickedUpdate.Players[pBKicked.PubKey] = pBKicked
+
+	merged := Merge(room, kickedUpdate)
+
+	// Wave 1 still includes both Alice and Bob (preserves deterministic history).
+	if len(merged.ActivePlayers(1)) != 2 {
+		t.Fatalf("expected 2 active players in wave 1, got %d", len(merged.ActivePlayers(1)))
+	}
+	// Wave 2 only includes Alice now that Bob was kicked at wave 2.
+	activeW2 := merged.ActivePlayers(2)
+	if len(activeW2) != 1 || activeW2[0].PubKey != idA.PubKeyHex {
+		t.Fatalf("expected only Alice active in wave 2, got %+v", activeW2)
+	}
+	// Alice alone marking Ready on wave 2 launches wave 2 without waiting on Bob.
+	wpA2 := PlayerWavePlan{PubKey: idA.PubKeyHex, Wave: 2, Rev: 1, Ready: true}
+	wpA2.Sign(roomID, idA)
+	merged.Waves[2] = map[string]PlayerWavePlan{idA.PubKeyHex: wpA2}
+	if st := merged.WaveLaunchInfo(2); !st.Launched || st.ActiveCount != 1 {
+		t.Fatalf("expected wave 2 to launch with 1 active player after kick, got %+v", st)
+	}
+}
+
 
 
