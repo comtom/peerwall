@@ -17,7 +17,7 @@ const (
 	TickRate    = 30   // Simulation ticks per second
 	MaxPlayers  = 5
 	StartCoreHP = 20
-	StartGold   = 140
+	StartGold   = 252
 	MaxTowerLv  = 3
 )
 
@@ -312,13 +312,15 @@ type MapPing struct {
 }
 
 type PlayerInfo struct {
-	PubKey     string `json:"pub_key"`
-	Name       string `json:"name"`
-	ColorIdx   int    `json:"color_idx"`
-	JoinedWave int    `json:"joined_wave"`
-	KickedWave int    `json:"kicked_wave,omitempty"`
-	Seq        uint64 `json:"seq"`
-	Sig        string `json:"sig,omitempty"`
+	PubKey     string         `json:"pub_key"`
+	Name       string         `json:"name"`
+	ColorIdx   int            `json:"color_idx"`
+	JoinedWave int            `json:"joined_wave"`
+	KickedWave int            `json:"kicked_wave,omitempty"`
+	LeftWave   int            `json:"left_wave,omitempty"`
+	Evicted    map[string]int `json:"evicted,omitempty"`
+	Seq        uint64         `json:"seq"`
+	Sig        string         `json:"sig,omitempty"`
 }
 
 type PlayerWavePlan struct {
@@ -414,13 +416,15 @@ func IdentityFromPrivHex(privHex string) (Identity, error) {
 
 func (p PlayerInfo) SigningPayload(roomID string) []byte {
 	canon := struct {
-		RoomID     string `json:"room_id"`
-		PubKey     string `json:"pub_key"`
-		Name       string `json:"name"`
-		ColorIdx   int    `json:"color_idx"`
-		JoinedWave int    `json:"joined_wave"`
-		KickedWave int    `json:"kicked_wave,omitempty"`
-		Seq        uint64 `json:"seq"`
+		RoomID     string         `json:"room_id"`
+		PubKey     string         `json:"pub_key"`
+		Name       string         `json:"name"`
+		ColorIdx   int            `json:"color_idx"`
+		JoinedWave int            `json:"joined_wave"`
+		KickedWave int            `json:"kicked_wave,omitempty"`
+		LeftWave   int            `json:"left_wave,omitempty"`
+		Evicted    map[string]int `json:"evicted,omitempty"`
+		Seq        uint64         `json:"seq"`
 	}{
 		RoomID:     roomID,
 		PubKey:     p.PubKey,
@@ -428,6 +432,8 @@ func (p PlayerInfo) SigningPayload(roomID string) []byte {
 		ColorIdx:   p.ColorIdx,
 		JoinedWave: p.JoinedWave,
 		KickedWave: p.KickedWave,
+		LeftWave:   p.LeftWave,
+		Evicted:    p.Evicted,
 		Seq:        p.Seq,
 	}
 	b, _ := json.Marshal(canon)

@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
@@ -42,6 +43,9 @@ func defeatReplayRect() rect    { return rect{X: 602, Y: 492, W: 128, H: 44} }
 func defeatInspectRect() rect   { return rect{X: 740, Y: 492, W: 118, H: 44} }
 
 func (g *Game) Draw(screen *ebiten.Image) {
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+
 	screen.Fill(ColBg)
 
 	if g.inLobby {
@@ -85,7 +89,12 @@ func (g *Game) drawLobby(screen *ebiten.Image) {
 		banner := rect{X: 300, Y: 24, W: 600, H: 58}
 		drawGlowOrb(screen, banner.X+banner.W/2, banner.Y+banner.H/2, 220, ColBlocked, 0.16+pulse*0.14)
 		drawCyberBox(screen, banner, rgba(48, 10, 18, 245), ColBlocked, rgba(255, 165, 175, 245))
-		ebitenutil.DebugPrintAt(screen, "!! KICKED FROM ROOM !!", 534, 34)
+		title := "!! KICKED FROM ROOM !!"
+		if strings.Contains(strings.ToLower(g.kickedMsg), "disconnect") {
+			title = "!! DISCONNECTED !!"
+		}
+		titleX := int(banner.X) + (int(banner.W)-len(title)*6)/2
+		ebitenutil.DebugPrintAt(screen, title, titleX, 34)
 		msgX := int(banner.X) + (int(banner.W)-len(g.kickedMsg)*6)/2
 		ebitenutil.DebugPrintAt(screen, g.kickedMsg, msgX, 56)
 	}

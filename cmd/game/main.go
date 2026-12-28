@@ -14,6 +14,7 @@ func main() {
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 
 	game := ui.NewGame()
+	defer game.LeaveRoom()
 	if err := ebiten.RunGame(game); err != nil {
 		log.Fatal(err)
 	}

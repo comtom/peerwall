@@ -163,6 +163,11 @@ func (t *NativeFileTransport) Close() error {
 	return nil
 }
 
+// RegisterUnloadHandler is a no-op on native desktop (cmd/game calls LeaveRoom on window close).
+func RegisterUnloadHandler(_ func()) func() {
+	return func() {}
+}
+
 type NativeIdentityStore struct {
 	name string
 }

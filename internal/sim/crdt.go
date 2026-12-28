@@ -6,6 +6,19 @@ import (
 	"sort"
 )
 
+func clonePlayerInfo(p PlayerInfo) PlayerInfo {
+	cp := p
+	if len(p.Evicted) > 0 {
+		cp.Evicted = make(map[string]int, len(p.Evicted))
+		for k, v := range p.Evicted {
+			cp.Evicted[k] = v
+		}
+	} else {
+		cp.Evicted = nil
+	}
+	return cp
+}
+
 func (r *RoomState) Clone() *RoomState {
 	if r == nil {
 		return nil
@@ -22,7 +35,7 @@ func (r *RoomState) Clone() *RoomState {
 		out.MaxPlayers = MaxPlayers
 	}
 	for k, v := range r.Players {
-		out.Players[k] = v
+		out.Players[k] = clonePlayerInfo(v)
 	}
 	for w, wm := range r.Waves {
 		nw := make(map[string]PlayerWavePlan, len(wm))
@@ -101,7 +114,7 @@ func Merge(a, b *RoomState) *RoomState {
 	// Merge players (union with LWW per pubkey, capped deterministically to MaxPlayers).
 	for pk, bp := range b.Players {
 		if ap, exists := out.Players[pk]; !exists || playerInfoBetter(bp, ap, out.RoomID) {
-			out.Players[pk] = bp
+			out.Players[pk] = clonePlayerInfo(bp)
 		}
 	}
 	trimPlayersToCap(out)
@@ -132,14 +145,117 @@ func Merge(a, b *RoomState) *RoomState {
 	return out
 }
 
+func minPosWave(a, b int) int {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 || a < b {
+		return a
+	}
+	return b
+}
+
+// EffectiveLeftWaves returns the deterministic earliest wave (>0) at which each
+// departed, kicked, or peer-evicted player is no longer active in the room.
+// Self-signed KickedWave/LeftWave always apply; peer Evicted claims are resolved
+// wave-by-wave by highest vote count so partitioned peers cannot evict live majorities
+// and mutual-eviction ties deterministically preserve the lowest PubKey.
+func (r *RoomState) EffectiveLeftWaves() map[string]int {
+	leftAt := make(map[string]int)
+	if r == nil {
+		return leftAt
+	}
+
+	waveSet := make(map[int]struct{})
+	for pk, p := range r.Players {
+		if sw := minPosWave(p.KickedWave, p.LeftWave); sw > 0 {
+			leftAt[pk] = sw
+		}
+		for target, w := range p.Evicted {
+			if w > 0 && target != pk {
+				waveSet[w] = struct{}{}
+			}
+		}
+	}
+	if len(waveSet) == 0 {
+		return leftAt
+	}
+
+	waves := make([]int, 0, len(waveSet))
+	for w := range waveSet {
+		waves = append(waves, w)
+	}
+	sort.Ints(waves)
+
+	for _, w := range waves {
+		for {
+			alive := make([]string, 0, len(r.Players))
+			aliveSet := make(map[string]bool, len(r.Players))
+			for pk, p := range r.Players {
+				if p.JoinedWave <= w && (leftAt[pk] == 0 || leftAt[pk] > w) {
+					alive = append(alive, pk)
+					aliveSet[pk] = true
+				}
+			}
+			if len(alive) <= 1 {
+				break
+			}
+
+			votes := make(map[string]int, len(alive))
+			maxVotes := 0
+			for _, voterPK := range alive {
+				voter := r.Players[voterPK]
+				for target, cw := range voter.Evicted {
+					if cw > 0 && cw <= w && target != voterPK && aliveSet[target] {
+						votes[target]++
+						if votes[target] > maxVotes {
+							maxVotes = votes[target]
+						}
+					}
+				}
+			}
+			if maxVotes == 0 {
+				break
+			}
+
+			top := make([]string, 0, len(alive))
+			for _, pk := range alive {
+				if votes[pk] == maxVotes {
+					top = append(top, pk)
+				}
+			}
+			sort.Strings(top)
+
+			if len(top) == len(alive) {
+				// Mutual-eviction tie: keep lowest PubKey so room is never emptied.
+				for _, pk := range top[1:] {
+					leftAt[pk] = w
+				}
+				break
+			}
+			for _, pk := range top {
+				leftAt[pk] = w
+			}
+		}
+	}
+
+	return leftAt
+}
+
+// PlayerLeftWave returns the earliest wave at which pubKey is no longer active (0 if active).
+func (r *RoomState) PlayerLeftWave(pubKey string) int {
+	return r.EffectiveLeftWaves()[pubKey]
+}
+
 func trimPlayersToCap(r *RoomState) {
 	capN := r.MaxPlayers
 	if capN <= 0 {
 		capN = MaxPlayers
 	}
+	leftAt := r.EffectiveLeftWaves()
 	active := make([]PlayerInfo, 0, len(r.Players))
 	for _, p := range r.Players {
-		if p.KickedWave == 0 {
+		if leftAt[p.PubKey] == 0 {
 			active = append(active, p)
 		}
 	}
@@ -154,7 +270,7 @@ func trimPlayersToCap(r *RoomState) {
 	})
 	trimmed := make(map[string]PlayerInfo, len(r.Players))
 	for _, p := range r.Players {
-		if p.KickedWave > 0 {
+		if leftAt[p.PubKey] > 0 {
 			trimmed[p.PubKey] = p
 		}
 	}
@@ -199,7 +315,7 @@ func (r *RoomState) Delta(remote StateSummary) *RoomState {
 	for pk, p := range r.Players {
 		rSeq, exists := remote.Players[pk]
 		if !exists || p.Seq > rSeq {
-			delta.Players[pk] = p
+			delta.Players[pk] = clonePlayerInfo(p)
 		}
 	}
 	for w, wm := range r.Waves {
@@ -248,9 +364,11 @@ func (r *RoomState) IsEmpty() bool {
 
 // ActivePlayers returns the deterministically sorted list of players participating in wave w.
 func (r *RoomState) ActivePlayers(wave int) []PlayerInfo {
+	leftAt := r.EffectiveLeftWaves()
 	var res []PlayerInfo
 	for _, p := range r.Players {
-		if p.JoinedWave <= wave && (p.KickedWave == 0 || wave < p.KickedWave) {
+		lw := leftAt[p.PubKey]
+		if p.JoinedWave <= wave && (lw == 0 || wave < lw) {
 			res = append(res, p)
 		}
 	}
@@ -311,10 +429,11 @@ func (r *RoomState) WaveLaunchInfo(wave int) WaveLaunchStatus {
 
 // NextAvailableColor picks the lowest unused color index 0..MaxPlayers-1 among active players.
 func (r *RoomState) NextAvailableColor() int {
+	leftAt := r.EffectiveLeftWaves()
 	used := make([]bool, MaxPlayers)
 	activeCount := 0
 	for _, p := range r.Players {
-		if p.KickedWave > 0 {
+		if leftAt[p.PubKey] > 0 {
 			continue
 		}
 		activeCount++

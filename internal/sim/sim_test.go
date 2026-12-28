@@ -384,5 +384,101 @@ func TestPlayerKickedWaveCRDT(t *testing.T) {
 	}
 }
 
+func TestDisconnectLeftWaveAndPeerEvictionCRDT(t *testing.T) {
+	roomID := "dc-room"
+	idA := GenerateIdentity()
+	idB := GenerateIdentity()
+	idC := GenerateIdentity()
+
+	// 1. Clean LeftWave preserves Wave 1 history and removes player from Wave 2+.
+	room := NewRoomState(roomID, 77)
+	pA := PlayerInfo{PubKey: idA.PubKeyHex, Name: "Alice", ColorIdx: 0, JoinedWave: 1, Seq: 1}
+	pA.Sign(roomID, idA)
+	pB := PlayerInfo{PubKey: idB.PubKeyHex, Name: "Bob", ColorIdx: 1, JoinedWave: 1, LeftWave: 2, Seq: 2}
+	pB.Sign(roomID, idB)
+	if !pB.Verify(roomID) {
+		t.Fatalf("LeftWave PlayerInfo signature failed verification")
+	}
+	room.Players[pA.PubKey] = pA
+	room.Players[pB.PubKey] = pB
+
+	if len(room.ActivePlayers(1)) != 2 {
+		t.Fatalf("expected 2 active players in wave 1, got %d", len(room.ActivePlayers(1)))
+	}
+	if active := room.ActivePlayers(2); len(active) != 1 || active[0].PubKey != idA.PubKeyHex {
+		t.Fatalf("expected only Alice in wave 2 after Bob left, got %+v", active)
+	}
+	if col := room.NextAvailableColor(); col != 1 {
+		t.Fatalf("expected departed player's color 1 to be available, got %d", col)
+	}
+
+	// 2. 3-player partition safety: A and C both evict B on wave 2; B alone evicts A and C.
+	// Majority (A & C) must prevail so only B is evicted!
+	part := NewRoomState(roomID, 88)
+	pa2 := PlayerInfo{
+		PubKey: idA.PubKeyHex, Name: "Alice", ColorIdx: 0, JoinedWave: 1, Seq: 2,
+		Evicted: map[string]int{idB.PubKeyHex: 2},
+	}
+	pa2.Sign(roomID, idA)
+	pb2 := PlayerInfo{
+		PubKey: idB.PubKeyHex, Name: "Bob", ColorIdx: 1, JoinedWave: 1, Seq: 2,
+		Evicted: map[string]int{idA.PubKeyHex: 2, idC.PubKeyHex: 2},
+	}
+	pb2.Sign(roomID, idB)
+	pc2 := PlayerInfo{
+		PubKey: idC.PubKeyHex, Name: "Cara", ColorIdx: 2, JoinedWave: 1, Seq: 2,
+		Evicted: map[string]int{idB.PubKeyHex: 2},
+	}
+	pc2.Sign(roomID, idC)
+	if !pa2.Verify(roomID) || !pb2.Verify(roomID) || !pc2.Verify(roomID) {
+		t.Fatalf("Evicted PlayerInfo signature failed verification")
+	}
+	part.Players[pa2.PubKey] = pa2
+	part.Players[pb2.PubKey] = pb2
+	part.Players[pc2.PubKey] = pc2
+
+	activeW2 := part.ActivePlayers(2)
+	if len(activeW2) != 2 {
+		t.Fatalf("expected 2 active players (A & C) in partition test, got %d", len(activeW2))
+	}
+	for _, p := range activeW2 {
+		if p.PubKey == idB.PubKeyHex {
+			t.Fatalf("expected partitioned player Bob to be evicted")
+		}
+	}
+
+	// 3. 3-player dual crash: A alone evicts both B and C -> both B and C disappear!
+	dual := NewRoomState(roomID, 89)
+	paDual := PlayerInfo{
+		PubKey: idA.PubKeyHex, Name: "Alice", ColorIdx: 0, JoinedWave: 1, Seq: 2,
+		Evicted: map[string]int{idB.PubKeyHex: 2, idC.PubKeyHex: 2},
+	}
+	paDual.Sign(roomID, idA)
+	dual.Players[paDual.PubKey] = paDual
+	dual.Players[idB.PubKeyHex] = PlayerInfo{PubKey: idB.PubKeyHex, Name: "Bob", ColorIdx: 1, JoinedWave: 1, Seq: 1}
+	dual.Players[idC.PubKeyHex] = PlayerInfo{PubKey: idC.PubKeyHex, Name: "Cara", ColorIdx: 2, JoinedWave: 1, Seq: 1}
+	if active := dual.ActivePlayers(2); len(active) != 1 || active[0].PubKey != idA.PubKeyHex {
+		t.Fatalf("expected only Alice after dual crash eviction, got %+v", active)
+	}
+
+	// 4. 2-player mutual eviction tie deterministically preserves lowest PubKey (never 0 players).
+	tie := NewRoomState(roomID, 90)
+	tie.Players[idA.PubKeyHex] = PlayerInfo{
+		PubKey: idA.PubKeyHex, Name: "Alice", ColorIdx: 0, JoinedWave: 1, Seq: 2,
+		Evicted: map[string]int{idB.PubKeyHex: 1},
+	}
+	tie.Players[idB.PubKeyHex] = PlayerInfo{
+		PubKey: idB.PubKeyHex, Name: "Bob", ColorIdx: 1, JoinedWave: 1, Seq: 2,
+		Evicted: map[string]int{idA.PubKeyHex: 1},
+	}
+	wantWinner := idA.PubKeyHex
+	if idB.PubKeyHex < wantWinner {
+		wantWinner = idB.PubKeyHex
+	}
+	if active := tie.ActivePlayers(1); len(active) != 1 || active[0].PubKey != wantWinner {
+		t.Fatalf("expected mutual-eviction tie to keep lowest pubkey %s, got %+v", wantWinner, active)
+	}
+}
+
 
 

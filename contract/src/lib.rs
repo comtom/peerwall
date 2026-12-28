@@ -124,6 +124,14 @@ pub struct PlayerInfo {
     pub joined_wave: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub kicked_wave: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub left_wave: i64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub evicted: BTreeMap<String, i64>,
     #[serde(default)]
     pub seq: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -142,6 +150,10 @@ impl PlayerInfo {
             joined_wave: i64,
             #[serde(skip_serializing_if = "is_zero_i64")]
             kicked_wave: i64,
+            #[serde(skip_serializing_if = "is_zero_i64")]
+            left_wave: i64,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            evicted: &'a BTreeMap<String, i64>,
             seq: u64,
         }
 
@@ -152,6 +164,8 @@ impl PlayerInfo {
             color_idx: self.color_idx,
             joined_wave: self.joined_wave,
             kicked_wave: self.kicked_wave,
+            left_wave: self.left_wave,
+            evicted: &self.evicted,
             seq: self.seq,
         };
         let bytes = serde_json::to_vec(&canon).unwrap_or_default();
@@ -415,16 +429,110 @@ fn wave_plan_better(a: &PlayerWavePlan, b: &PlayerWavePlan, room_id: &str) -> bo
     ha > hb
 }
 
+fn min_pos_wave(a: i64, b: i64) -> i64 {
+    if a <= 0 {
+        b
+    } else if b <= 0 || a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Deterministic earliest departure wave (>0) for each departed/kicked/peer-evicted player
+/// (exact parity with Go `RoomState.EffectiveLeftWaves`).
+pub fn effective_left_waves(state: &RoomState) -> BTreeMap<String, i64> {
+    let mut left_at: BTreeMap<String, i64> = BTreeMap::new();
+    let mut waves: Vec<i64> = Vec::new();
+
+    for (pk, p) in &state.players {
+        let sw = min_pos_wave(p.kicked_wave, p.left_wave);
+        if sw > 0 {
+            left_at.insert(pk.clone(), sw);
+        }
+        for (target, &w) in &p.evicted {
+            if w > 0 && target != pk {
+                waves.push(w);
+            }
+        }
+    }
+    if waves.is_empty() {
+        return left_at;
+    }
+    waves.sort_unstable();
+    waves.dedup();
+
+    for w in waves {
+        loop {
+            let alive: Vec<String> = state
+                .players
+                .iter()
+                .filter(|(pk, p)| {
+                    let lw = left_at.get(*pk).copied().unwrap_or(0);
+                    p.joined_wave <= w && (lw == 0 || lw > w)
+                })
+                .map(|(pk, _)| pk.clone())
+                .collect();
+            if alive.len() <= 1 {
+                break;
+            }
+
+            let mut votes: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut max_votes: usize = 0;
+            for voter_pk in &alive {
+                if let Some(voter) = state.players.get(voter_pk) {
+                    for (target, &cw) in &voter.evicted {
+                        if cw > 0
+                            && cw <= w
+                            && target != voter_pk
+                            && alive.binary_search(target).is_ok()
+                        {
+                            let c = votes.entry(target.as_str()).or_insert(0);
+                            *c += 1;
+                            if *c > max_votes {
+                                max_votes = *c;
+                            }
+                        }
+                    }
+                }
+            }
+            if max_votes == 0 {
+                break;
+            }
+
+            let top: Vec<String> = alive
+                .iter()
+                .filter(|pk| votes.get(pk.as_str()).copied().unwrap_or(0) == max_votes)
+                .cloned()
+                .collect();
+
+            if top.len() == alive.len() {
+                // Mutual-eviction tie: keep lowest pub_key (alive/top are sorted via BTreeMap).
+                for pk in top.into_iter().skip(1) {
+                    left_at.insert(pk, w);
+                }
+                break;
+            }
+            for pk in top {
+                left_at.insert(pk, w);
+            }
+        }
+    }
+
+    left_at
+}
+
 fn trim_players_to_cap(state: &mut RoomState) {
     let cap_n = if state.max_players <= 0 {
         MAX_PLAYERS as usize
     } else {
         state.max_players as usize
     };
+    let left_at = effective_left_waves(state);
     let mut active: Vec<PlayerInfo> = state
         .players
         .values()
-        .filter(|p| p.kicked_wave == 0)
+        .filter(|p| !left_at.contains_key(&p.pub_key))
         .cloned()
         .collect();
     if active.len() <= cap_n {
@@ -439,7 +547,7 @@ fn trim_players_to_cap(state: &mut RoomState) {
     let mut trimmed: BTreeMap<String, PlayerInfo> = state
         .players
         .iter()
-        .filter(|(_, p)| p.kicked_wave > 0)
+        .filter(|(pk, _)| left_at.contains_key(*pk))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     for p in active {
@@ -579,10 +687,11 @@ pub fn validate_room_state(
     } else {
         state.max_players as usize
     };
+    let left_at = effective_left_waves(state);
     let active_count = state
         .players
-        .values()
-        .filter(|p| p.kicked_wave == 0)
+        .keys()
+        .filter(|pk| !left_at.contains_key(*pk))
         .count();
     if active_count > cap_n {
         return Err(format!(
@@ -603,6 +712,23 @@ pub fn validate_room_state(
                 "invalid negative kicked_wave {} for player {pk}",
                 player.kicked_wave
             ));
+        }
+        if player.left_wave < 0 {
+            return Err(format!(
+                "invalid negative left_wave {} for player {pk}",
+                player.left_wave
+            ));
+        }
+        for (target, &wave) in &player.evicted {
+            if wave < 1 {
+                return Err(format!(
+                    "invalid evicted wave {} for target {target} by player {pk}",
+                    wave
+                ));
+            }
+            if target == pk {
+                return Err(format!("player {pk} cannot self-evict in evicted map"));
+            }
         }
         if !verify_player_info(&state.room_id, player) {
             return Err(format!("invalid Ed25519 signature for player {pk}"));
@@ -871,6 +997,8 @@ mod tests {
                 color_idx,
                 joined_wave: 1,
                 kicked_wave: 0,
+                left_wave: 0,
+                evicted: BTreeMap::new(),
                 seq: 1,
                 sig: String::new(),
             },
@@ -1065,6 +1193,8 @@ mod tests {
                     color_idx: i as i64,
                     joined_wave,
                     kicked_wave: 0,
+                    left_wave: 0,
+                    evicted: BTreeMap::new(),
                     seq: 1,
                     sig: String::new(),
                 },
@@ -1127,6 +1257,8 @@ mod tests {
                 color_idx: 2,
                 joined_wave: 1,
                 kicked_wave: 0,
+                left_wave: 0,
+                evicted: BTreeMap::new(),
                 seq: 3,
                 sig: String::new(),
             },
@@ -1380,6 +1512,8 @@ mod tests {
                 color_idx: 0,
                 joined_wave: 1,
                 kicked_wave: 2,
+                left_wave: 0,
+                evicted: BTreeMap::new(),
                 seq: 2,
                 sig: String::new(),
             },
@@ -1392,6 +1526,8 @@ mod tests {
                 color_idx: 1,
                 joined_wave: 1,
                 kicked_wave: 0,
+                left_wave: 0,
+                evicted: BTreeMap::new(),
                 seq: 1,
                 sig: String::new(),
             },
@@ -1404,6 +1540,8 @@ mod tests {
                 color_idx: 0,
                 joined_wave: 2,
                 kicked_wave: 0,
+                left_wave: 0,
+                evicted: BTreeMap::new(),
                 seq: 1,
                 sig: String::new(),
             },
@@ -1429,11 +1567,140 @@ mod tests {
                 color_idx: 0,
                 joined_wave: 1,
                 kicked_wave: -1,
+                left_wave: 0,
+                evicted: BTreeMap::new(),
                 seq: 3,
                 sig: String::new(),
             },
         );
         bad_state.players.insert(p_bad.pub_key.clone(), p_bad);
         assert!(validate_room_state(&bad_state, Some(room_id)).is_err());
+    }
+
+    #[test]
+    fn test_disconnect_left_wave_and_peer_eviction_validation() {
+        let room_id = "dc-contract-room";
+        let seed = seed_from_string(room_id);
+        let id_a = TestIdentity::from_seed(41);
+        let id_b = TestIdentity::from_seed(42);
+        let id_c = TestIdentity::from_seed(43);
+
+        // 3-player partition: A and C both evict B on wave 2; B evicts A and C on wave 2.
+        // Majority (A & C) wins: only B is evicted!
+        let mut state = RoomState::new(room_id, seed);
+        state.max_players = 2;
+
+        let mut ev_a = BTreeMap::new();
+        ev_a.insert(id_b.pub_key_hex.clone(), 2);
+        let p_a = id_a.sign_player(
+            room_id,
+            PlayerInfo {
+                pub_key: id_a.pub_key_hex.clone(),
+                name: "Alice".to_owned(),
+                color_idx: 0,
+                joined_wave: 1,
+                kicked_wave: 0,
+                left_wave: 0,
+                evicted: ev_a,
+                seq: 2,
+                sig: String::new(),
+            },
+        );
+
+        let mut ev_b = BTreeMap::new();
+        ev_b.insert(id_a.pub_key_hex.clone(), 2);
+        ev_b.insert(id_c.pub_key_hex.clone(), 2);
+        let p_b = id_b.sign_player(
+            room_id,
+            PlayerInfo {
+                pub_key: id_b.pub_key_hex.clone(),
+                name: "Bob".to_owned(),
+                color_idx: 1,
+                joined_wave: 1,
+                kicked_wave: 0,
+                left_wave: 0,
+                evicted: ev_b,
+                seq: 2,
+                sig: String::new(),
+            },
+        );
+
+        let mut ev_c = BTreeMap::new();
+        ev_c.insert(id_b.pub_key_hex.clone(), 2);
+        let p_c = id_c.sign_player(
+            room_id,
+            PlayerInfo {
+                pub_key: id_c.pub_key_hex.clone(),
+                name: "Cara".to_owned(),
+                color_idx: 2,
+                joined_wave: 1,
+                kicked_wave: 0,
+                left_wave: 0,
+                evicted: ev_c,
+                seq: 2,
+                sig: String::new(),
+            },
+        );
+
+        state.players.insert(p_a.pub_key.clone(), p_a.clone());
+        state.players.insert(p_b.pub_key.clone(), p_b);
+        state.players.insert(p_c.pub_key.clone(), p_c);
+
+        let left = effective_left_waves(&state);
+        assert_eq!(left.get(&id_b.pub_key_hex), Some(&2));
+        assert!(!left.contains_key(&id_a.pub_key_hex));
+        assert!(!left.contains_key(&id_c.pub_key_hex));
+        // Only 2 active (A, C) <= max_players 2 -> valid!
+        assert_eq!(validate_room_state(&state, Some(room_id)), Ok(()));
+        assert!(
+            String::from_utf8(p_a.signing_payload(room_id))
+                .unwrap()
+                .contains(r#""evicted":{"#)
+        );
+
+        // Self-eviction in evicted map must be rejected.
+        let mut self_ev = BTreeMap::new();
+        self_ev.insert(id_a.pub_key_hex.clone(), 1);
+        let p_self = id_a.sign_player(
+            room_id,
+            PlayerInfo {
+                pub_key: id_a.pub_key_hex.clone(),
+                name: "Alice".to_owned(),
+                color_idx: 0,
+                joined_wave: 1,
+                kicked_wave: 0,
+                left_wave: 0,
+                evicted: self_ev,
+                seq: 3,
+                sig: String::new(),
+            },
+        );
+        let mut bad = state.clone();
+        bad.players.insert(p_self.pub_key.clone(), p_self);
+        assert!(validate_room_state(&bad, Some(room_id)).is_err());
+
+        // Clean LeftWave frees slot and validates.
+        let mut left_state = RoomState::new(room_id, seed);
+        let p_left = id_a.sign_player(
+            room_id,
+            PlayerInfo {
+                pub_key: id_a.pub_key_hex.clone(),
+                name: "Alice".to_owned(),
+                color_idx: 0,
+                joined_wave: 1,
+                kicked_wave: 0,
+                left_wave: 1,
+                evicted: BTreeMap::new(),
+                seq: 2,
+                sig: String::new(),
+            },
+        );
+        assert!(
+            String::from_utf8(p_left.signing_payload(room_id))
+                .unwrap()
+                .contains(r#""left_wave":1"#)
+        );
+        left_state.players.insert(p_left.pub_key.clone(), p_left);
+        assert_eq!(validate_room_state(&left_state, Some(room_id)), Ok(()));
     }
 }

@@ -168,6 +168,7 @@ func (t *BrowserTransport) postRelayJSON(raw string) {
 	}
 	opts := js.Global().Get("Object").New()
 	opts.Set("method", "POST")
+	opts.Set("keepalive", true)
 	headers := js.Global().Get("Object").New()
 	headers.Set("Content-Type", "application/json")
 	opts.Set("headers", headers)
@@ -336,6 +337,24 @@ func (t *BrowserTransport) Close() error {
 		t.fnCb = js.Func{}
 	}
 	return nil
+}
+
+// RegisterUnloadHandler invokes fn when the browser tab/window is closed or navigated away.
+func RegisterUnloadHandler(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	cb := js.FuncOf(func(_ js.Value, _ []js.Value) any {
+		fn()
+		return nil
+	})
+	js.Global().Call("addEventListener", "pagehide", cb)
+	js.Global().Call("addEventListener", "beforeunload", cb)
+	return func() {
+		js.Global().Call("removeEventListener", "pagehide", cb)
+		js.Global().Call("removeEventListener", "beforeunload", cb)
+		cb.Release()
+	}
 }
 
 // BrowserIdentityStore persists identity in window.name (NOT sessionStorage alone!),

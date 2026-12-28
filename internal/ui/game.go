@@ -20,7 +20,17 @@ const (
 	// MaxAutoReadyBeforeKick is how many times a player is auto-readied before being
 	// kicked from the room for inactivity.
 	MaxAutoReadyBeforeKick = 3
+	// HeartbeatInterval is how often connected clients publish a signed liveness bump.
+	HeartbeatInterval = 10 * time.Second
+	// DisconnectTimeout is how long a peer can go silent before teammates evict them.
+	DisconnectTimeout = 30 * time.Second
 )
+
+type peerLiveness struct {
+	seq      uint64
+	revSum   uint64
+	lastSeen time.Time
+}
 
 type ToolMode int
 
@@ -83,8 +93,15 @@ type Game struct {
 	room *sim.RoomState
 	snap *sim.WorldSnapshot
 
+	stateMu       sync.Mutex
 	mu            sync.Mutex
 	pendingRemote []*sim.RoomState
+
+	// Disconnect detection (background heartbeat + peer liveness tracking)
+	peerSeen     map[string]peerLiveness
+	lastFrameAt  time.Time
+	hbStopCh     chan struct{}
+	unregUnload  func()
 
 	// Local UI state
 	tool           ToolMode
@@ -119,7 +136,7 @@ func NewGame() *Game {
 	roomID := store.InitialRoomID()
 	now := time.Now()
 
-	return &Game{
+	g := &Game{
 		transport:    fsync.NewTransport(),
 		idStore:      store,
 		identity:     id,
@@ -130,12 +147,17 @@ func NewGame() *Game {
 		focusField:   0,
 		lastActiveAt: now,
 		buildPhaseAt: now,
+		peerSeen:     make(map[string]peerLiveness),
 		tool:         ToolWall,
 		replaySpeed:  2,
 		replayAlpha:  1.0,
 		fx:           NewFXManager(),
 		sfx:          NewSFXEngine(),
 	}
+	g.unregUnload = fsync.RegisterUnloadHandler(func() {
+		g.LeaveRoom()
+	})
+	return g
 }
 
 func (g *Game) Layout(outsideWidth, outsideHeight int) (int, int) {
@@ -177,6 +199,8 @@ func (g *Game) joinRoom() {
 	now := time.Now()
 	g.lastActiveAt = now
 	g.buildPhaseAt = now
+	g.lastFrameAt = now
+	g.peerSeen = make(map[string]peerLiveness)
 	g.idleWave = g.snap.CurrentWave
 	g.lastCursorX, g.lastCursorY = ebiten.CursorPosition()
 
@@ -185,8 +209,96 @@ func (g *Game) joinRoom() {
 		g.pendingRemote = append(g.pendingRemote, remote)
 		g.mu.Unlock()
 	})
+	g.startHeartbeatLoop()
 	g.sfx.Play(SfxReady, g.animTick)
 	g.toast(fmt.Sprintf("Joined '%s' via %s", roomID, g.transport.Mode()))
+}
+
+func (g *Game) startHeartbeatLoop() {
+	g.stopHeartbeatLoop()
+	stop := make(chan struct{})
+	g.hbStopCh = stop
+	go func() {
+		ticker := time.NewTicker(HeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				g.sendHeartbeat()
+			}
+		}
+	}()
+}
+
+func (g *Game) stopHeartbeatLoop() {
+	if g.hbStopCh != nil {
+		close(g.hbStopCh)
+		g.hbStopCh = nil
+	}
+}
+
+// sendHeartbeat bumps our signed PlayerInfo.Seq so peers know our tab is still open
+// (runs on a background timer so hidden/background browser tabs stay alive).
+func (g *Game) sendHeartbeat() {
+	g.stateMu.Lock()
+	if g.inLobby || g.room == nil || g.snap == nil {
+		g.stateMu.Unlock()
+		return
+	}
+	me, ok := g.room.Players[g.identity.PubKeyHex]
+	if !ok || g.room.PlayerLeftWave(me.PubKey) > 0 {
+		g.stateMu.Unlock()
+		return
+	}
+	me.Seq++
+	me.Sign(g.room.RoomID, g.identity)
+	g.room.Players[me.PubKey] = me
+	toSend := g.room.Clone()
+	tr := g.transport
+	g.stateMu.Unlock()
+
+	if tr != nil {
+		_ = tr.Publish(toSend)
+	}
+}
+
+// LeaveRoom publishes a self-signed LeftWave departure (used on browser tab/window close).
+func (g *Game) LeaveRoom() {
+	g.stateMu.Lock()
+	if g.inLobby || g.room == nil || g.snap == nil {
+		g.stateMu.Unlock()
+		return
+	}
+	me, ok := g.room.Players[g.identity.PubKeyHex]
+	if !ok {
+		me = sim.PlayerInfo{
+			PubKey:     g.identity.PubKeyHex,
+			Name:       g.nameInput,
+			ColorIdx:   g.colorChoice,
+			JoinedWave: g.snap.CurrentWave,
+		}
+	}
+	me.LeftWave = g.snap.CurrentWave
+	me.Seq++
+	me.Sign(g.room.RoomID, g.identity)
+	g.room.Players[me.PubKey] = me
+	toSend := g.room.Clone()
+	tr := g.transport
+
+	g.stopHeartbeatLoop()
+	// Rotate stored identity so a page reload (F5) rejoins cleanly without colliding with LeftWave.
+	g.identity = sim.GenerateIdentity()
+	if g.idStore != nil {
+		g.idStore.SaveIdentity(g.identity, g.nameInput)
+	}
+	g.inLobby = true
+	g.stateMu.Unlock()
+
+	if tr != nil {
+		_ = tr.Publish(toSend)
+	}
 }
 
 func (g *Game) toast(msg string) {
@@ -195,6 +307,9 @@ func (g *Game) toast(msg string) {
 }
 
 func (g *Game) Update() error {
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+
 	g.animTick++
 	g.fx.Update(g.animTick)
 	if g.statusToastTTL > 0 {
@@ -206,11 +321,17 @@ func (g *Game) Update() error {
 		return nil
 	}
 
+	now := time.Now()
 	g.drainRemoteUpdates()
+	if g.inLobby {
+		return nil
+	}
+	g.noteFrameResume(now)
+	g.checkPeerDisconnects(now)
 	g.updateHover()
 	g.handleHotkeys()
 	g.handleClicks()
-	g.trackInactivity(time.Now())
+	g.trackInactivity(now)
 
 	if g.replaying && g.replayRunner != nil {
 		// Game runs at 60fps; sim is 30 ticks/sec.
@@ -315,12 +436,7 @@ func (g *Game) drainRemoteUpdates() {
 	g.pendingRemote = nil
 	g.mu.Unlock()
 
-	prevKicked := make(map[string]bool, len(g.room.Players))
-	for pk, p := range g.room.Players {
-		if p.KickedWave > 0 {
-			prevKicked[pk] = true
-		}
-	}
+	prevGone := g.room.EffectiveLeftWaves()
 
 	changed := false
 	needsReply := false
@@ -359,14 +475,31 @@ func (g *Game) drainRemoteUpdates() {
 		now := time.Now()
 		g.lastActiveAt = now
 		g.buildPhaseAt = now
+		g.lastFrameAt = now
+		g.peerSeen = make(map[string]peerLiveness)
 		g.idleWave = 1
 		g.sfx.Play(SfxReady, g.animTick)
 		g.toast(fmt.Sprintf("Room restarted! Fresh map (Run #%d)", g.room.Epoch+1))
 	} else {
-		for pk, p := range g.room.Players {
-			if pk != g.identity.PubKeyHex && p.KickedWave > 0 && !prevKicked[pk] {
-				g.toast(fmt.Sprintf("%s was kicked because of inactivity", p.Name))
+		newGone := g.room.EffectiveLeftWaves()
+		if newGone[g.identity.PubKeyHex] > 0 && prevGone[g.identity.PubKeyHex] == 0 {
+			g.returnToLobbyRemoved("You were disconnected from the room (connection timed out).")
+			return
+		}
+		for pk, lw := range newGone {
+			if pk == g.identity.PubKeyHex || lw == 0 || prevGone[pk] > 0 {
+				continue
 			}
+			p := g.room.Players[pk]
+			switch {
+			case p.KickedWave > 0:
+				g.toast(fmt.Sprintf("%s was kicked because of inactivity", p.Name))
+			case p.LeftWave > 0:
+				g.toast(fmt.Sprintf("%s left the room", p.Name))
+			default:
+				g.toast(fmt.Sprintf("%s disconnected", p.Name))
+			}
+			delete(g.peerSeen, pk)
 		}
 	}
 
@@ -420,9 +553,10 @@ func (g *Game) drainRemoteUpdates() {
 }
 
 func (g *Game) pickNonConflictingColor(myKey string, preferred int) int {
+	leftAt := g.room.EffectiveLeftWaves()
 	used := make([]bool, sim.MaxPlayers)
 	for pk, p := range g.room.Players {
-		if pk == myKey || p.KickedWave > 0 {
+		if pk == myKey || leftAt[pk] > 0 {
 			continue
 		}
 		if p.ColorIdx >= 0 && p.ColorIdx < sim.MaxPlayers {
@@ -533,6 +667,8 @@ func (g *Game) restartRoom() {
 	now := time.Now()
 	g.lastActiveAt = now
 	g.buildPhaseAt = now
+	g.lastFrameAt = now
+	g.peerSeen = make(map[string]peerLiveness)
 	g.idleWave = 1
 	g.stopReplay()
 	g.snap = sim.ReduceRoomState(g.room)
@@ -619,6 +755,111 @@ func (g *Game) checkInactivity(now time.Time) {
 	}
 }
 
+func playerRevSum(room *sim.RoomState, pubKey string) uint64 {
+	var sum uint64
+	for _, wm := range room.Waves {
+		if plan, ok := wm[pubKey]; ok {
+			sum += plan.Rev
+		}
+	}
+	return sum
+}
+
+// noteFrameResume resets peer liveness timers if this tab/machine was paused or asleep (>5s gap)
+// so live teammates aren't falsely evicted before queued heartbeats arrive.
+func (g *Game) noteFrameResume(now time.Time) {
+	if !g.lastFrameAt.IsZero() && now.Sub(g.lastFrameAt) > 5*time.Second {
+		for pk, seen := range g.peerSeen {
+			seen.lastSeen = now
+			g.peerSeen[pk] = seen
+		}
+	}
+	g.lastFrameAt = now
+}
+
+// checkPeerDisconnects tracks peer heartbeat/plan progress and evicts peers silent for >= DisconnectTimeout.
+func (g *Game) checkPeerDisconnects(now time.Time) {
+	if g.inLobby || g.room == nil || g.snap == nil {
+		return
+	}
+	if g.peerSeen == nil {
+		g.peerSeen = make(map[string]peerLiveness)
+	}
+
+	active := g.room.ActivePlayers(g.snap.CurrentWave)
+	var timedOut []sim.PlayerInfo
+	for _, p := range active {
+		if p.PubKey == g.identity.PubKeyHex {
+			continue
+		}
+		revSum := playerRevSum(g.room, p.PubKey)
+		seen, ok := g.peerSeen[p.PubKey]
+		if !ok || p.Seq > seen.seq || revSum > seen.revSum {
+			g.peerSeen[p.PubKey] = peerLiveness{seq: p.Seq, revSum: revSum, lastSeen: now}
+			continue
+		}
+		if now.Sub(seen.lastSeen) >= DisconnectTimeout {
+			timedOut = append(timedOut, p)
+		}
+	}
+	if len(timedOut) == 0 {
+		return
+	}
+
+	me, ok := g.room.Players[g.identity.PubKeyHex]
+	if !ok {
+		return
+	}
+	if me.Evicted == nil {
+		me.Evicted = make(map[string]int, len(timedOut))
+	} else {
+		cp := make(map[string]int, len(me.Evicted)+len(timedOut))
+		for k, v := range me.Evicted {
+			cp[k] = v
+		}
+		me.Evicted = cp
+	}
+	for _, p := range timedOut {
+		me.Evicted[p.PubKey] = g.snap.CurrentWave
+		delete(g.peerSeen, p.PubKey)
+		g.toast(fmt.Sprintf("%s disconnected", p.Name))
+	}
+	me.Seq++
+	me.Sign(g.room.RoomID, g.identity)
+	g.room.Players[me.PubKey] = me
+
+	g.recomputeSnapshot(true)
+	if g.transport != nil {
+		_ = g.transport.Publish(g.room)
+	}
+}
+
+func (g *Game) returnToLobbyRemoved(msg string) {
+	g.stopHeartbeatLoop()
+	if g.transport != nil {
+		_ = g.transport.Close()
+	}
+
+	// Rotate local keypair so rejoining the same room later drops in cleanly without
+	// colliding with the departed/kicked tombstone from earlier waves.
+	g.identity = sim.GenerateIdentity()
+	if g.idStore != nil {
+		g.idStore.SaveIdentity(g.identity, g.nameInput)
+	}
+
+	g.stopReplay()
+	g.selectedTile = nil
+	g.hoverTile = nil
+	g.dismissedDefeat = false
+	g.autoReadyCount = 0
+	g.peerSeen = make(map[string]peerLiveness)
+	g.inLobby = true
+	g.kickedMsg = msg
+	if g.sfx != nil {
+		g.sfx.Play(SfxError, g.animTick)
+	}
+}
+
 func (g *Game) kickSelfForInactivity() {
 	if g.room != nil && g.snap != nil {
 		me, ok := g.room.Players[g.identity.PubKeyHex]
@@ -638,27 +879,7 @@ func (g *Game) kickSelfForInactivity() {
 			_ = g.transport.Publish(g.room)
 		}
 	}
-	if g.transport != nil {
-		_ = g.transport.Close()
-	}
-
-	// Rotate local keypair so rejoining the same room later drops in cleanly without
-	// colliding with the kicked tombstone from earlier waves.
-	g.identity = sim.GenerateIdentity()
-	if g.idStore != nil {
-		g.idStore.SaveIdentity(g.identity, g.nameInput)
-	}
-
-	g.stopReplay()
-	g.selectedTile = nil
-	g.hoverTile = nil
-	g.dismissedDefeat = false
-	g.autoReadyCount = 0
-	g.inLobby = true
-	g.kickedMsg = "You were kicked from the room because of inactivity."
-	if g.sfx != nil {
-		g.sfx.Play(SfxError, g.animTick)
-	}
+	g.returnToLobbyRemoved("You were kicked from the room because of inactivity.")
 }
 
 func (g *Game) currentPlan() sim.PlayerWavePlan {

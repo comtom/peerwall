@@ -295,3 +295,149 @@ func TestInactivityAutoReadyAndKick(t *testing.T) {
 	}
 }
 
+func TestDisconnectDetectionLeaveAndTimeout(t *testing.T) {
+	idA := sim.GenerateIdentity()
+	idB := sim.GenerateIdentity()
+	roomID := "dc-ui-room"
+
+	room := sim.NewRoomState(roomID, 321)
+	pA := sim.PlayerInfo{PubKey: idA.PubKeyHex, Name: "Alice", ColorIdx: 0, JoinedWave: 1, Seq: 1}
+	pA.Sign(roomID, idA)
+	pB := sim.PlayerInfo{PubKey: idB.PubKeyHex, Name: "Bob", ColorIdx: 1, JoinedWave: 1, Seq: 1}
+	pB.Sign(roomID, idB)
+	room.Players[pA.PubKey] = pA
+	room.Players[pB.PubKey] = pB
+
+	// Alice already marked Ready on Wave 1 (waiting for Bob).
+	wpA := sim.PlayerWavePlan{
+		PubKey: idA.PubKeyHex, Wave: 1, Rev: 1, Ready: true,
+		Actions: []sim.Action{{Kind: sim.ActionBuild, X: 18, Y: 5, Tower: sim.TowerPulse}},
+	}
+	wpA.Sign(roomID, idA)
+	room.Waves[1] = map[string]sim.PlayerWavePlan{idA.PubKeyHex: wpA}
+
+	trA := &stubTransport{}
+	t0 := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
+	gameA := &Game{
+		transport:   trA,
+		idStore:     &stubIdentityStore{id: idA, name: "Alice"},
+		identity:    idA,
+		inLobby:     false,
+		nameInput:   "Alice",
+		roomInput:   roomID,
+		room:        room.Clone(),
+		snap:        sim.ReduceRoomState(room),
+		peerSeen:    make(map[string]peerLiveness),
+		lastFrameAt: t0,
+		fx:          NewFXManager(),
+		sfx:         &SFXEngine{Muted: true},
+	}
+
+	// Initial observation at t0: Bob is tracked, not timed out.
+	gameA.checkPeerDisconnects(t0)
+	if len(gameA.room.ActivePlayers(1)) != 2 {
+		t.Fatalf("expected 2 active players at t0")
+	}
+
+	// Heartbeat from Bob at t0+20s bumps Bob.Seq -> resets timeout window!
+	bobHB := room.Clone()
+	pBHB := bobHB.Players[idB.PubKeyHex]
+	pBHB.Seq = 2
+	pBHB.Sign(roomID, idB)
+	bobHB.Players[idB.PubKeyHex] = pBHB
+	gameA.pendingRemote = []*sim.RoomState{bobHB}
+	gameA.drainRemoteUpdates()
+	gameA.checkPeerDisconnects(t0.Add(20 * time.Second))
+
+	// At t0+49s (29s since Bob's heartbeat): still NOT timed out!
+	gameA.checkPeerDisconnects(t0.Add(49 * time.Second))
+	if len(gameA.room.ActivePlayers(1)) != 2 {
+		t.Fatalf("expected Bob still active 29s after heartbeat")
+	}
+
+	// Simulate sleep/tab-resume (>5s frame gap): noteFrameResume grants fresh grace window.
+	gameA.lastFrameAt = t0.Add(20 * time.Second)
+	gameA.noteFrameResume(t0.Add(55 * time.Second))
+	gameA.checkPeerDisconnects(t0.Add(55 * time.Second))
+	if len(gameA.room.ActivePlayers(1)) != 2 {
+		t.Fatalf("expected noteFrameResume to prevent false eviction after sleep/tab-hide")
+	}
+
+	// Now Bob stays silent for full DisconnectTimeout (30s) after t0+55s -> evicted at t0+85s!
+	gameA.checkPeerDisconnects(t0.Add(55*time.Second + DisconnectTimeout))
+	if len(gameA.room.ActivePlayers(1)) != 1 || gameA.room.ActivePlayers(1)[0].PubKey != idA.PubKeyHex {
+		t.Fatalf("expected Bob evicted after DisconnectTimeout, got %+v", gameA.room.ActivePlayers(1))
+	}
+	if !strings.Contains(gameA.statusToast, "Bob") || !strings.Contains(strings.ToLower(gameA.statusToast), "disconnected") {
+		t.Fatalf("expected disconnect toast for Bob, got %q", gameA.statusToast)
+	}
+	// Since Alice was already Ready on Wave 1, Wave 1 should now have launched!
+	if gameA.snap.CurrentWave != 2 {
+		t.Fatalf("expected Wave 1 to launch once silent Bob was evicted, got wave %d", gameA.snap.CurrentWave)
+	}
+	if len(trA.published) == 0 {
+		t.Fatalf("expected eviction update to be published")
+	}
+	evictState := trA.published[len(trA.published)-1]
+	if !evictState.Players[idA.PubKeyHex].Verify(roomID) {
+		t.Fatalf("expected Alice's eviction PlayerInfo to have valid Ed25519 signature")
+	}
+
+	// If Bob later reconnects and receives evictState, Bob cleanly returns to Lobby with rotated key.
+	trB := &stubTransport{}
+	gameB := &Game{
+		transport: trB,
+		idStore:   &stubIdentityStore{id: idB, name: "Bob"},
+		identity:  idB,
+		inLobby:   false,
+		nameInput: "Bob",
+		roomInput: roomID,
+		room:      bobHB.Clone(),
+		snap:      sim.ReduceRoomState(bobHB),
+		peerSeen:  make(map[string]peerLiveness),
+		fx:        NewFXManager(),
+		sfx:       &SFXEngine{Muted: true},
+	}
+	gameB.pendingRemote = []*sim.RoomState{evictState}
+	gameB.drainRemoteUpdates()
+	if !gameB.inLobby || !strings.Contains(strings.ToLower(gameB.kickedMsg), "disconnected") {
+		t.Fatalf("expected evicted Bob to return to lobby with disconnect notice, inLobby=%v msg=%q", gameB.inLobby, gameB.kickedMsg)
+	}
+	if gameB.identity.PubKeyHex == idB.PubKeyHex {
+		t.Fatalf("expected Bob's identity to rotate on disconnect return to lobby")
+	}
+
+	// Clean browser/tab close (LeaveRoom) publishes signed LeftWave and rotates identity.
+	trLeave := &stubTransport{}
+	idC := sim.GenerateIdentity()
+	leaveRoom := sim.NewRoomState(roomID, 321)
+	pC := sim.PlayerInfo{PubKey: idC.PubKeyHex, Name: "Cara", ColorIdx: 2, JoinedWave: 1, Seq: 1}
+	pC.Sign(roomID, idC)
+	leaveRoom.Players[pC.PubKey] = pC
+	gameC := &Game{
+		transport: trLeave,
+		idStore:   &stubIdentityStore{id: idC, name: "Cara"},
+		identity:  idC,
+		inLobby:   false,
+		nameInput: "Cara",
+		roomInput: roomID,
+		room:      leaveRoom,
+		snap:      sim.ReduceRoomState(leaveRoom),
+		fx:        NewFXManager(),
+		sfx:       &SFXEngine{Muted: true},
+	}
+	gameC.sendHeartbeat()
+	if gameC.room.Players[idC.PubKeyHex].Seq != 2 {
+		t.Fatalf("expected sendHeartbeat to bump Seq to 2, got %d", gameC.room.Players[idC.PubKeyHex].Seq)
+	}
+	gameC.LeaveRoom()
+	if !gameC.inLobby || gameC.identity.PubKeyHex == idC.PubKeyHex {
+		t.Fatalf("expected LeaveRoom to set inLobby and rotate identity")
+	}
+	lastLeave := trLeave.published[len(trLeave.published)-1]
+	pCLeft := lastLeave.Players[idC.PubKeyHex]
+	if pCLeft.LeftWave != 1 || !pCLeft.Verify(roomID) {
+		t.Fatalf("expected signed LeftWave=1 on LeaveRoom, got %+v", pCLeft)
+	}
+}
+
