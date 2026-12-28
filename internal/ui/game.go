@@ -91,8 +91,9 @@ type Game struct {
 	autoReadyCount int
 
 	// Synchronized CRDT Room state
-	room *sim.RoomState
-	snap *sim.WorldSnapshot
+	room   *sim.RoomState
+	snap   *sim.WorldSnapshot
+	waveCP *sim.WaveCheckpoint
 
 	stateMu       sync.Mutex
 	mu            sync.Mutex
@@ -197,7 +198,7 @@ func (g *Game) joinRoom() {
 	p.Sign(roomID, g.identity)
 	g.room.Players[p.PubKey] = p
 
-	g.snap = sim.ReduceRoomState(g.room)
+	g.snap, g.waveCP = sim.ReduceRoomStateWithCache(g.room, nil)
 	g.refreshSortedBuildTowers()
 	g.hoverCacheValid = false
 	g.lastSeenWave = g.snap.LastCompletedWave
@@ -654,7 +655,7 @@ func (g *Game) recomputeSnapshot(autoReplay bool) {
 	if g.snap != nil && g.snap.BuildBoard != nil {
 		prevTowers = g.snap.BuildBoard.Towers
 	}
-	g.snap = sim.ReduceRoomState(g.room)
+	g.snap, g.waveCP = sim.ReduceRoomStateWithCache(g.room, g.waveCP)
 	g.refreshSortedBuildTowers()
 	g.hoverCacheValid = false
 
@@ -691,6 +692,7 @@ func (g *Game) startReplay(wave int) {
 	}
 	g.replaying = true
 	g.showWaveSummary = false
+	g.selectedTile = nil
 	g.replayWave = wave
 	g.replayRunner = sim.NewWaveRunner(g.snap.LastWaveBoardPre, wave, g.room.Seed, players)
 	g.replaySubTick = 0
@@ -748,7 +750,7 @@ func (g *Game) restartRoom() {
 	g.peerSeen = make(map[string]peerLiveness)
 	g.idleWave = 1
 	g.stopReplay()
-	g.snap = sim.ReduceRoomState(g.room)
+	g.snap, g.waveCP = sim.ReduceRoomStateWithCache(g.room, nil)
 	g.refreshSortedBuildTowers()
 	g.hoverCacheValid = false
 	_ = g.transport.Publish(g.room)
@@ -929,6 +931,7 @@ func (g *Game) returnToLobbyRemoved(msg string) {
 	g.stopReplay()
 	g.selectedTile = nil
 	g.hoverTile = nil
+	g.waveCP = nil
 	g.dismissedDefeat = false
 	g.autoReadyCount = 0
 	g.peerSeen = make(map[string]peerLiveness)

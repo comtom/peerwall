@@ -2,6 +2,7 @@ package sim
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -514,6 +515,96 @@ func BenchmarkPreviewBuildPath(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		board.PreviewBuildPath(5, 6)
 	}
+}
+
+func TestReduceRoomStateWithCacheParity(t *testing.T) {
+	room := NewRoomState("cache-parity", 77)
+	idA := GenerateIdentity()
+	room.Players[idA.PubKeyHex] = PlayerInfo{PubKey: idA.PubKeyHex, Name: "Alice", ColorIdx: 0, JoinedWave: 1, Seq: 1}
+	room.Waves[1] = map[string]PlayerWavePlan{
+		idA.PubKeyHex: {
+			PubKey: idA.PubKeyHex, Wave: 1, Rev: 1, Ready: true,
+			Actions: []Action{
+				{Kind: ActionBuild, X: 18, Y: 5, Tower: TowerPulse},
+				{Kind: ActionBuild, X: 18, Y: 8, Tower: TowerPulse},
+				{Kind: ActionBuild, X: 17, Y: 6, Tower: TowerFrost},
+				{Kind: ActionBuild, X: 19, Y: 6, Tower: TowerPulse},
+			},
+		},
+	}
+
+	snap1, cp := ReduceRoomStateWithCache(room, nil)
+	if snap1.CurrentWave != 2 || cp == nil || cp.CompletedWave != 1 {
+		t.Fatalf("expected wave 2 with checkpoint at wave 1, got wave=%d cp=%+v", snap1.CurrentWave, cp)
+	}
+
+	// Build-phase edits on wave 2 should reuse checkpoint at wave 1 and match uncached byte-for-byte.
+	room.Waves[2] = map[string]PlayerWavePlan{
+		idA.PubKeyHex: {
+			PubKey: idA.PubKeyHex, Wave: 2, Rev: 1,
+			Actions: []Action{{Kind: ActionBuild, X: 16, Y: 5, Tower: TowerWall}},
+		},
+	}
+	cached2, cp2 := ReduceRoomStateWithCache(room, cp)
+	uncached2 := ReduceRoomState(room)
+	if !reflect.DeepEqual(cached2, uncached2) {
+		t.Fatalf("cached wave 2 snapshot diverged from uncached ReduceRoomState")
+	}
+	if cp2 != cp {
+		t.Fatalf("expected wave 2 build edit to reuse wave 1 checkpoint")
+	}
+
+	// Historical mutation on wave 1 must invalidate checkpoint and still match uncached.
+	w1 := room.Waves[1][idA.PubKeyHex]
+	w1.Rev++
+	w1.Actions = append(w1.Actions, Action{Kind: ActionBuild, X: 16, Y: 8, Tower: TowerWall})
+	room.Waves[1][idA.PubKeyHex] = w1
+	cachedInvalid, _ := ReduceRoomStateWithCache(room, cp2)
+	uncachedInvalid := ReduceRoomState(room)
+	if !reflect.DeepEqual(cachedInvalid, uncachedInvalid) {
+		t.Fatalf("invalidated cache snapshot diverged from uncached ReduceRoomState")
+	}
+}
+
+func BenchmarkReduceRoomStateBuildEdit(b *testing.B) {
+	room := NewRoomState("bench-reduce", 77)
+	idA := GenerateIdentity()
+	room.Players[idA.PubKeyHex] = PlayerInfo{PubKey: idA.PubKeyHex, Name: "Alice", ColorIdx: 0, JoinedWave: 1, Seq: 1}
+	room.Waves[1] = map[string]PlayerWavePlan{
+		idA.PubKeyHex: {
+			PubKey: idA.PubKeyHex, Wave: 1, Rev: 1, Ready: true,
+			Actions: []Action{
+				{Kind: ActionBuild, X: 18, Y: 5, Tower: TowerPulse},
+				{Kind: ActionBuild, X: 18, Y: 8, Tower: TowerPulse},
+				{Kind: ActionBuild, X: 17, Y: 6, Tower: TowerFrost},
+				{Kind: ActionBuild, X: 19, Y: 6, Tower: TowerPulse},
+			},
+		},
+	}
+	room.Waves[2] = map[string]PlayerWavePlan{
+		idA.PubKeyHex: {
+			PubKey: idA.PubKeyHex, Wave: 2, Rev: 1,
+			Actions: []Action{{Kind: ActionBuild, X: 15, Y: 5, Tower: TowerWall}},
+		},
+	}
+
+	snapCheck, cp := ReduceRoomStateWithCache(room, nil)
+	if snapCheck.GameOver || snapCheck.CurrentWave != 2 {
+		b.Fatalf("expected wave 2 build phase, got wave=%d gameOver=%v", snapCheck.CurrentWave, snapCheck.GameOver)
+	}
+
+	b.Run("Uncached", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			ReduceRoomState(room)
+		}
+	})
+	b.Run("Cached", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			ReduceRoomStateWithCache(room, cp)
+		}
+	})
 }
 
 

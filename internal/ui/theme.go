@@ -5,7 +5,6 @@ import (
 	"math"
 
 	"github.com/hajimehoshi/ebiten/v2"
-	"github.com/hajimehoshi/ebiten/v2/vector"
 )
 
 const (
@@ -121,9 +120,9 @@ func (r rect) Contains(px, py int) bool {
 }
 
 func drawBox(dst *ebiten.Image, r rect, fill, border color.RGBA, strokeW float32) {
-	vector.DrawFilledRect(dst, r.X, r.Y, r.W, r.H, fill, false)
+	fillRectFast(dst, r.X, r.Y, r.W, r.H, fill)
 	if strokeW > 0 {
-		vector.StrokeRect(dst, r.X, r.Y, r.W, r.H, strokeW, border, false)
+		strokeRectFast(dst, r.X, r.Y, r.W, r.H, strokeW, border)
 	}
 }
 

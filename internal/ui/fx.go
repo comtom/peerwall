@@ -21,13 +21,35 @@ var (
 	aaDiscImg       *ebiten.Image
 	aaLineImg       *ebiten.Image
 	aaLineSubImg    *ebiten.Image
+	aaSolidImg      *ebiten.Image
+	aaSolidSubImg   *ebiten.Image
+	wallBaseImgs    [5]*ebiten.Image
 	arenaFloorImg   *ebiten.Image
 	arenaStaticImg  *ebiten.Image
 	arenaStaticSeed uint64
 	arenaStaticInit bool
 	fxInitOnce      bool
 	sharedDrawOp    ebiten.DrawImageOptions
+
+	unitCircle20 [21][2]float32
+	unitCircle28 [29][2]float32
+	unitCircle48 [49][2]float32
 )
+
+func init() {
+	fillCircleLUT := func(dst [][2]float32) {
+		n := len(dst) - 1
+		step := 2 * math.Pi / float64(n)
+		for i := 0; i <= n; i++ {
+			s, c := math.Sincos(float64(i) * step)
+			dst[i][0] = float32(c)
+			dst[i][1] = float32(s)
+		}
+	}
+	fillCircleLUT(unitCircle20[:])
+	fillCircleLUT(unitCircle28[:])
+	fillCircleLUT(unitCircle48[:])
+}
 
 func ensureFXTextures() {
 	if fxInitOnce {
@@ -138,6 +160,39 @@ func ensureFXTextures() {
 	}
 	aaLineImg.WritePixels(lpix)
 	aaLineSubImg = aaLineImg.SubImage(image.Rect(1, 0, 3, 6)).(*ebiten.Image)
+
+	// 2d. 3x3 solid white pixel (center 1x1 subimage) drawn with FilterLinear so rectangles
+	// stay razor-sharp AND never break GPU batching with AA circles/lines!
+	aaSolidImg = ebiten.NewImage(3, 3)
+	spix := make([]byte, 3*3*4)
+	for i := range spix {
+		spix[i] = 255
+	}
+	aaSolidImg.WritePixels(spix)
+	aaSolidSubImg = aaSolidImg.SubImage(image.Rect(1, 1, 2, 2)).(*ebiten.Image)
+
+	// 2e. Pre-baked 44x44 static Wall sprites per player color (turns 14 draw calls/wall into 1!)
+	for ci := 0; ci < len(wallBaseImgs); ci++ {
+		img := ebiten.NewImage(TileSize, TileSize)
+		c := PlayerColor(ci)
+		darkFill := rgba(c.R/7+10, c.G/7+12, c.B/7+20, 248)
+		midFill := rgba(c.R/3+12, c.G/3+15, c.B/3+24, 255)
+		cx, cy := float32(TileSize/2), float32(TileSize/2)
+		half := float32(TileSize/2 - 5)
+		fillRectFast(img, cx-half+2, cy-half+3, half*2, half*2, rgba(2, 4, 10, 160))
+		fillRectFast(img, cx-half, cy-half, half*2, half*2, darkFill)
+		fillRectFast(img, cx-half+4, cy-half+4, half*2-8, half*2-8, midFill)
+		strokeRectFast(img, cx-half, cy-half, half*2, half*2, 1.8, c)
+		fillRectFast(img, cx-half+1, cy-half+0.3, half*2-2, 1.4, withAlpha(rgba(255, 255, 255, 255), 110))
+		bOff := half - 3.5
+		rivetCol := rgba(220, 245, 255, 210)
+		drawAACircle(img, cx-bOff, cy-bOff, 1.6, rivetCol)
+		drawAACircle(img, cx-bOff, cy+bOff, 1.6, rivetCol)
+		drawAACircle(img, cx+bOff, cy-bOff, 1.6, rivetCol)
+		drawAACircle(img, cx+bOff, cy+bOff, 1.6, rivetCol)
+		drawRegularPoly(img, cx, cy, 5.2, 4, 0, c, 1.6)
+		wallBaseImgs[ci] = img
+	}
 
 	// 3. Cached high-detail arena floor with subtle radial lighting, sector lines & corner crosshairs
 	aw := sim.GridW * TileSize
@@ -290,18 +345,80 @@ func drawAALine(dst *ebiten.Image, x0, y0, x1, y1, width float32, c color.RGBA) 
 	dst.DrawImage(aaLineSubImg, &sharedDrawOp)
 }
 
-// drawAACircleStroke renders a smooth GPU-antialiased stroked circle using batched drawAALine segments.
+// fillRectFast draws a solid rectangle with FilterLinear & zero heap allocations
+// so it batches seamlessly alongside AA circles, lines, and sprites.
+func fillRectFast(dst *ebiten.Image, x, y, w, h float32, c color.RGBA) {
+	if c.A == 0 || w <= 0 || h <= 0 {
+		return
+	}
+	ensureFXTextures()
+	sharedDrawOp.GeoM.Reset()
+	sharedDrawOp.ColorScale.Reset()
+	sharedDrawOp.Blend = ebiten.BlendSourceOver
+	sharedDrawOp.Filter = ebiten.FilterLinear
+	sharedDrawOp.GeoM.Scale(float64(w), float64(h))
+	sharedDrawOp.GeoM.Translate(float64(x), float64(y))
+	sharedDrawOp.ColorScale.ScaleWithColor(c)
+	dst.DrawImage(aaSolidSubImg, &sharedDrawOp)
+}
+
+// strokeRectFast draws a rectangle outline with FilterLinear & zero heap allocations.
+func strokeRectFast(dst *ebiten.Image, x, y, w, h, strokeW float32, c color.RGBA) {
+	if c.A == 0 || strokeW <= 0 {
+		return
+	}
+	if strokeW >= w || strokeW >= h {
+		fillRectFast(dst, x-strokeW*0.5, y-strokeW*0.5, w+strokeW, h+strokeW, c)
+		return
+	}
+	hs := strokeW * 0.5
+	fillRectFast(dst, x-hs, y-hs, w+strokeW, strokeW, c)
+	fillRectFast(dst, x-hs, y+h-hs, w+strokeW, strokeW, c)
+	fillRectFast(dst, x-hs, y+hs, strokeW, h-strokeW, c)
+	fillRectFast(dst, x+w-hs, y+hs, strokeW, h-strokeW, c)
+}
+
+// drawWallSprite draws a pre-baked 44x44 armored cyber-wall in a single batched DrawImage call.
+func drawWallSprite(dst *ebiten.Image, colorIdx int, cx, cy, scale float32) {
+	ensureFXTextures()
+	if colorIdx < 0 {
+		colorIdx = 0
+	}
+	img := wallBaseImgs[colorIdx%len(wallBaseImgs)]
+	sharedDrawOp.GeoM.Reset()
+	sharedDrawOp.ColorScale.Reset()
+	sharedDrawOp.Blend = ebiten.BlendSourceOver
+	sharedDrawOp.Filter = ebiten.FilterLinear
+	half := float64(TileSize) * 0.5
+	sharedDrawOp.GeoM.Translate(-half, -half)
+	if scale != 1.0 {
+		sharedDrawOp.GeoM.Scale(float64(scale), float64(scale))
+	}
+	sharedDrawOp.GeoM.Translate(float64(cx), float64(cy))
+	dst.DrawImage(img, &sharedDrawOp)
+}
+
+// drawAACircleStroke renders a smooth GPU-antialiased stroked circle using precomputed unit-circle LUTs.
 func drawAACircleStroke(dst *ebiten.Image, cx, cy, radius, strokeW float32, c color.RGBA) {
 	if c.A == 0 || radius <= 0.5 || strokeW <= 0.05 {
 		return
 	}
-	segs := 20
+	var lut [][2]float32
 	if radius > 40 {
-		segs = 48
+		lut = unitCircle48[:]
 	} else if radius > 14 {
-		segs = 28
+		lut = unitCircle28[:]
+	} else {
+		lut = unitCircle20[:]
 	}
-	drawRegularPoly(dst, cx, cy, radius, segs, 0, c, strokeW)
+	px := cx + lut[0][0]*radius
+	py := cy + lut[0][1]*radius
+	for i := 1; i < len(lut); i++ {
+		nx := cx + lut[i][0]*radius
+		ny := cy + lut[i][1]*radius
+		drawAALine(dst, px, py, nx, ny, strokeW, c)
+		px, py = nx, ny
+	}
 }
 
 func drawGlowOrb(dst *ebiten.Image, cx, cy, radius float32, c color.RGBA, intensity float32) {
@@ -901,8 +1018,8 @@ func (fx *FXManager) DrawFloatingTexts(screen *ebiten.Image) {
 		tx := int(t.X+sx) - len(t.Text)*3
 		ty := int(t.Y + sy)
 		bgA := uint8(alphaFrac * 185)
-		vector.DrawFilledRect(screen, float32(tx-3), float32(ty-1), float32(len(t.Text)*6+6), 14, rgba(8, 12, 22, bgA), false)
-		vector.StrokeRect(screen, float32(tx-3), float32(ty-1), float32(len(t.Text)*6+6), 14, 1, withAlpha(t.Col, uint8(alphaFrac*130)), false)
+		fillRectFast(screen, float32(tx-3), float32(ty-1), float32(len(t.Text)*6+6), 14, rgba(8, 12, 22, bgA))
+		strokeRectFast(screen, float32(tx-3), float32(ty-1), float32(len(t.Text)*6+6), 14, 1, withAlpha(t.Col, uint8(alphaFrac*130)))
 		ebitenutil.DebugPrintAt(screen, t.Text, tx, ty)
 	}
 
@@ -911,6 +1028,6 @@ func (fx *FXManager) DrawFloatingTexts(screen *ebiten.Image) {
 		a := uint8(fx.CoreFlash * 120)
 		arenaW := float32(sim.GridW * TileSize)
 		arenaH := float32(sim.GridH * TileSize)
-		vector.StrokeRect(screen, GridX, GridY, arenaW, arenaH, 8, rgba(255, 42, 78, a), false)
+		strokeRectFast(screen, GridX, GridY, arenaW, arenaH, 8, rgba(255, 42, 78, a))
 	}
 }

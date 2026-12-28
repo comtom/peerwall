@@ -10,7 +10,6 @@ import (
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
-	"github.com/hajimehoshi/ebiten/v2/vector"
 
 	"freenet-td/internal/sim"
 )
@@ -67,10 +66,10 @@ func (g *Game) drawLobby(screen *ebiten.Image) {
 	t := float64(g.animTick)
 
 	for x := 0; x < ScreenW; x += 48 {
-		vector.StrokeLine(screen, float32(x), 0, float32(x), ScreenH, 1, rgba(16, 24, 44, 255), false)
+		fillRectFast(screen, float32(x), 0, 1, ScreenH, rgba(16, 24, 44, 255))
 	}
 	for y := 0; y < ScreenH; y += 48 {
-		vector.StrokeLine(screen, 0, float32(y), ScreenW, float32(y), 1, rgba(16, 24, 44, 255), false)
+		fillRectFast(screen, 0, float32(y), ScreenW, 1, rgba(16, 24, 44, 255))
 	}
 	for i := 0; i < 6; i++ {
 		c := PlayerPalette[i%len(PlayerPalette)]
@@ -106,7 +105,7 @@ func (g *Game) drawLobby(screen *ebiten.Image) {
 	drawPeerwallLogo(screen, 600, 168, 430)
 
 	ebitenutil.DebugPrintAt(screen, "SERVERLESS 3-5 PLAYER ASYNC CO-OP TD ON FREENET", 458, 224)
-	vector.StrokeLine(screen, 390, 246, 810, 246, 1.1, ColBorder, false)
+	fillRectFast(screen, 390, 245.5, 420, 1.1, ColBorder)
 
 	ebitenutil.DebugPrintAt(screen, "Drop in anytime, shape the neon maze with friends,", 450, 256)
 	ebitenutil.DebugPrintAt(screen, "and survive smart flankers, EMP & bosses with zero server.", 428, 272)
@@ -156,7 +155,7 @@ func (g *Game) drawLobby(screen *ebiten.Image) {
 
 func (g *Game) drawTopBar(screen *ebiten.Image) {
 	drawBox(screen, rect{X: 0, Y: 0, W: ScreenW, H: 58}, ColPanel, ColBorder, 1)
-	vector.StrokeLine(screen, 0, 58, ScreenW, 58, 1.4, withAlpha(ColSpawn, 110), false)
+	fillRectFast(screen, 0, 57.3, ScreenW, 1.4, withAlpha(ColSpawn, 110))
 
 	board := g.activeBoard()
 	coreHP := board.CoreHP
@@ -195,7 +194,7 @@ func (g *Game) drawTopBar(screen *ebiten.Image) {
 	if hpRatio < 0.25 {
 		hpCol = ColBlocked
 	}
-	vector.DrawFilledRect(screen, 463, 34, 92*hpRatio, 9, hpCol, false)
+	fillRectFast(screen, 463, 34, 92*hpRatio, 9, hpCol)
 
 	myGold := g.snap.BuildBoard.Gold[g.identity.PubKeyHex]
 	drawCyberBox(screen, rect{X: 462, Y: 8, W: 94, H: 20}, rgba(40, 30, 10, 255), ColGold, ColGold)
@@ -328,7 +327,8 @@ func (g *Game) drawArena(screen *ebiten.Image) {
 	}
 
 	// Draw towers using cached Y-then-X sorted slice (zero allocs/sorts per frame!).
-	// Pass 1 batches all tower ambient glows (BlendLighter); Pass 2 renders tower bodies.
+	// Pass 1: tower ambient glows (BlendLighter); Pass 2: tower bodies (FilterLinear BlendSourceOver);
+	// Pass 3: tower muzzle/core/hit/EMP over-glows (BlendLighter).
 	var towers []*sim.Tower
 	if g.replaying && g.replayRunner != nil {
 		towers = g.replayRunner.SortedTowers
@@ -343,6 +343,11 @@ func (g *Game) drawArena(screen *ebiten.Image) {
 	for _, t := range towers {
 		if t.HP > 0 {
 			g.drawDetailedTower(screen, board, t, sx, sy)
+		}
+	}
+	for _, t := range towers {
+		if t.HP > 0 {
+			g.drawTowerOverGlow(screen, t, sx, sy)
 		}
 	}
 
@@ -429,8 +434,8 @@ func (g *Game) drawArena(screen *ebiten.Image) {
 	if g.snap.GameOver && !g.replaying {
 		pulse := float32(0.5 + 0.5*math.Sin(float64(g.animTick)*0.12))
 		// Subtle crimson defeat tint & pulsing alarm frame over arena
-		vector.DrawFilledRect(screen, GridX, GridY, arenaW, arenaH, rgba(90, 8, 20, uint8(34+pulse*20)), false)
-		vector.StrokeRect(screen, GridX, GridY, arenaW, arenaH, 4.0, withAlpha(ColBlocked, uint8(165+pulse*85)), false)
+		fillRectFast(screen, GridX, GridY, arenaW, arenaH, rgba(90, 8, 20, uint8(34+pulse*20)))
+		strokeRectFast(screen, GridX, GridY, arenaW, arenaH, 4.0, withAlpha(ColBlocked, uint8(165+pulse*85)))
 
 		msg := fmt.Sprintf("!!! DEFEAT: FORTRESS DESTROYED ON WAVE %d — CLICK [RESTART ROOM] TO PLAY AGAIN !!!", g.snap.CurrentWave)
 		bw := float32(len(msg)*6 + 32)
@@ -547,6 +552,10 @@ func (g *Game) drawReplayEntities(screen *ebiten.Image, sx, sy float32) {
 		}
 	}
 
+	// Batch all projectile glows (BlendLighter) before projectile bodies (BlendSourceOver).
+	for _, p := range wr.Projectiles {
+		g.drawProjectileGlow(screen, p, g.replayAlpha, sx, sy)
+	}
 	for _, p := range wr.Projectiles {
 		g.drawDetailedProjectile(screen, p, g.replayAlpha, sx, sy)
 	}
@@ -611,9 +620,9 @@ func (g *Game) drawSidebar(screen *ebiten.Image) {
 		drawCyberButton(screen, rr, readyLabel, readyCol, active, rr.Contains(mx, my), g.replaying)
 		if flashReady {
 			// Bright neon perimeter pulse on top of the button frame (keeping label text crisp)
-			vector.StrokeRect(screen, rr.X-1, rr.Y-1, rr.W+2, rr.H+2, 2.4, withAlpha(readyCol, uint8(110+flash*145)), false)
+			strokeRectFast(screen, rr.X-1, rr.Y-1, rr.W+2, rr.H+2, 2.4, withAlpha(readyCol, uint8(110+flash*145)))
 			if flash > 0.65 {
-				vector.StrokeRect(screen, rr.X, rr.Y, rr.W, rr.H, 1.2, rgba(255, 255, 255, uint8((flash-0.65)*600)), false)
+				strokeRectFast(screen, rr.X, rr.Y, rr.W, rr.H, 1.2, rgba(255, 255, 255, uint8((flash-0.65)*600)))
 			}
 		}
 	}
@@ -627,7 +636,7 @@ func (g *Game) drawSidebar(screen *ebiten.Image) {
 	}
 	drawCyberButton(screen, sideReplayRect(), replayLabel, ColSpawn, g.replaying, sideReplayRect().Contains(mx, my), g.snap.LastCompletedWave == 0)
 
-	vector.StrokeLine(screen, SideX+8, 202, SideX+SideW-8, 202, 1, ColBorder, false)
+	fillRectFast(screen, SideX+8, 201.5, SideW-16, 1, ColBorder)
 
 	// Selected Tower / Active Tool Inspector
 	ebitenutil.DebugPrintAt(screen, "INSPECTOR", SideX+12, 210)
@@ -696,7 +705,7 @@ func (g *Game) drawSidebar(screen *ebiten.Image) {
 		ebitenutil.DebugPrintAt(screen, "repair [R], or sell.", SideX+12, 276)
 	}
 
-	vector.StrokeLine(screen, SideX+8, 442, SideX+SideW-8, 442, 1, ColBorder, false)
+	fillRectFast(screen, SideX+8, 441.5, SideW-16, 1, ColBorder)
 	ebitenutil.DebugPrintAt(screen, "MAP PINGS [P]", SideX+12, 448)
 	for i, txt := range quickPingTexts {
 		r := sidePingPresetRect(i)
@@ -706,7 +715,7 @@ func (g *Game) drawSidebar(screen *ebiten.Image) {
 
 	// Cached count of damaged structures to remind teammates before launching next wave!
 	damagedCnt := g.snap.DamagedTowers
-	vector.StrokeLine(screen, SideX+8, 590, SideX+SideW-8, 590, 1, ColBorder, false)
+	fillRectFast(screen, SideX+8, 589.5, SideW-16, 1, ColBorder)
 	ebitenutil.DebugPrintAt(screen, fmt.Sprintf("MAZE LEN: %d", len(board.Preview)), SideX+12, 598)
 	if g.autoReadyCount > 0 {
 		ebitenutil.DebugPrintAt(screen, fmt.Sprintf("AUTO-READY: %d/%d (3=KICK)", g.autoReadyCount, MaxAutoReadyBeforeKick), SideX+12, 616)
@@ -722,7 +731,7 @@ func (g *Game) drawSidebar(screen *ebiten.Image) {
 
 func (g *Game) drawBottomBar(screen *ebiten.Image) {
 	drawBox(screen, rect{X: 0, Y: 686, W: ScreenW, H: 74}, ColPanel, ColBorder, 1)
-	vector.StrokeLine(screen, 0, 686, ScreenW, 686, 1.4, withAlpha(ColSpawn, 110), false)
+	fillRectFast(screen, 0, 685.3, ScreenW, 1.4, withAlpha(ColSpawn, 110))
 	mx, my := ebiten.CursorPosition()
 
 	if g.replaying {
@@ -754,7 +763,7 @@ func (g *Game) drawBottomBar(screen *ebiten.Image) {
 			}
 			barR := rect{X: 740, Y: 724, W: 430, H: 12}
 			drawBox(screen, barR, ColPanelAlt, ColBorder, 1)
-			vector.DrawFilledRect(screen, barR.X+1, barR.Y+1, (barR.W-2)*prog, barR.H-2, ColSpawn, false)
+			fillRectFast(screen, barR.X+1, barR.Y+1, (barR.W-2)*prog, barR.H-2, ColSpawn)
 		}
 		return
 	}
@@ -824,7 +833,7 @@ func (g *Game) drawWaveSummaryModal(screen *ebiten.Image) {
 	if isDefeat {
 		// Dramatic crimson defeat backdrop!
 		pulse := float32(0.5 + 0.5*math.Sin(float64(g.animTick)*0.1))
-		vector.DrawFilledRect(screen, 0, 0, ScreenW, ScreenH, rgba(22, 4, 10, 210), false)
+		fillRectFast(screen, 0, 0, ScreenW, ScreenH, rgba(22, 4, 10, 210))
 		drawGlowOrb(screen, 620, 230, 240, ColBlocked, 0.25+pulse*0.14)
 
 		card := rect{X: 356, Y: 158, W: 528, H: 400}
@@ -843,7 +852,7 @@ func (g *Game) drawWaveSummaryModal(screen *ebiten.Image) {
 		}
 		ebitenutil.DebugPrintAt(screen, fmt.Sprintf("FINAL WAVE: %d  |  TOTAL KILLED: %d  |  UNITS LOST: %d  |  CORE HP: 0/%d",
 			out.Wave, totalKills, totalLost, sim.StartCoreHP), 388, 234)
-		vector.StrokeLine(screen, 380, 258, 860, 258, 1.2, withAlpha(ColBlocked, 160), false)
+		fillRectFast(screen, 380, 257.4, 480, 1.2, withAlpha(ColBlocked, 160))
 
 		ebitenutil.DebugPrintAt(screen, "FULL-RUN CO-OP MVP LEADERBOARD", 388, 270)
 
@@ -886,7 +895,7 @@ func (g *Game) drawWaveSummaryModal(screen *ebiten.Image) {
 	}
 
 	// Wave Cleared Victory Modal
-	vector.DrawFilledRect(screen, 0, 0, ScreenW, ScreenH, rgba(4, 6, 14, 180), false)
+	fillRectFast(screen, 0, 0, ScreenW, ScreenH, rgba(4, 6, 14, 180))
 	title := fmt.Sprintf("WAVE %d CLEARED!", out.Wave)
 	accent := ColGood
 
@@ -897,7 +906,7 @@ func (g *Game) drawWaveSummaryModal(screen *ebiten.Image) {
 	ebitenutil.DebugPrintAt(screen, title, 515, 208)
 	ebitenutil.DebugPrintAt(screen, fmt.Sprintf("Core HP: %d->%d | Killed: %d/%d | Lost: %d | +%dg",
 		out.CoreHPBefore, out.CoreHPAfter, out.KilledCount, out.TotalEnemies, out.TowersLost, out.SharedBounty), 392, 236)
-	vector.StrokeLine(screen, 395, 260, 795, 260, 1, ColBorder, false)
+	fillRectFast(screen, 395, 259.5, 400, 1, ColBorder)
 
 	ebitenutil.DebugPrintAt(screen, "CO-OP MVP BREAKDOWN", 400, 272)
 

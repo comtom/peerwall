@@ -6,7 +6,6 @@ import (
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
-	"github.com/hajimehoshi/ebiten/v2/vector"
 
 	"freenet-td/internal/sim"
 )
@@ -34,26 +33,28 @@ func lerpF(a, b, t float32) float32 {
 
 func drawCyberBox(dst *ebiten.Image, r rect, fill, border color.RGBA, accent color.RGBA) {
 	if fill.A > 0 {
-		vector.DrawFilledRect(dst, r.X, r.Y, r.W, r.H, fill, false)
+		fillRectFast(dst, r.X, r.Y, r.W, r.H, fill)
 	}
 	// Delicate glass sheen along top edge
-	vector.DrawFilledRect(dst, r.X+1, r.Y+1, r.W-2, 2, withAlpha(accent, 34), false)
-	vector.StrokeRect(dst, r.X, r.Y, r.W, r.H, 1.1, border, false)
+	fillRectFast(dst, r.X+1, r.Y+1, r.W-2, 2, withAlpha(accent, 34))
+	strokeRectFast(dst, r.X, r.Y, r.W, r.H, 1.1, border)
 
-	// Precision sci-fi corner brackets
+	// Precision sci-fi corner brackets (axis-aligned fillRectFast -> 0 trig, 0 allocs, stays in FilterLinear batch!)
 	bl := float32(7)
 	if r.W < 28 || r.H < 28 {
 		bl = 4
 	}
+	const bw = float32(1.8)
+	const hb = bw * 0.5
 	bc := withAlpha(accent, 220)
-	vector.StrokeLine(dst, r.X, r.Y, r.X+bl, r.Y, 1.8, bc, false)
-	vector.StrokeLine(dst, r.X, r.Y, r.X, r.Y+bl, 1.8, bc, false)
-	vector.StrokeLine(dst, r.X+r.W-bl, r.Y, r.X+r.W, r.Y, 1.8, bc, false)
-	vector.StrokeLine(dst, r.X+r.W, r.Y, r.X+r.W, r.Y+bl, 1.8, bc, false)
-	vector.StrokeLine(dst, r.X, r.Y+r.H, r.X+bl, r.Y+r.H, 1.8, bc, false)
-	vector.StrokeLine(dst, r.X, r.Y+r.H-bl, r.X, r.Y+r.H, 1.8, bc, false)
-	vector.StrokeLine(dst, r.X+r.W-bl, r.Y+r.H, r.X+r.W, r.Y+r.H, 1.8, bc, false)
-	vector.StrokeLine(dst, r.X+r.W, r.Y+r.H-bl, r.X+r.W, r.Y+r.H, 1.8, bc, false)
+	fillRectFast(dst, r.X, r.Y-hb, bl, bw, bc)
+	fillRectFast(dst, r.X-hb, r.Y, bw, bl, bc)
+	fillRectFast(dst, r.X+r.W-bl, r.Y-hb, bl, bw, bc)
+	fillRectFast(dst, r.X+r.W-hb, r.Y, bw, bl, bc)
+	fillRectFast(dst, r.X, r.Y+r.H-hb, bl, bw, bc)
+	fillRectFast(dst, r.X-hb, r.Y+r.H-bl, bw, bl, bc)
+	fillRectFast(dst, r.X+r.W-bl, r.Y+r.H-hb, bl, bw, bc)
+	fillRectFast(dst, r.X+r.W-hb, r.Y+r.H-bl, bw, bl, bc)
 }
 
 func drawCyberButton(dst *ebiten.Image, r rect, label string, accent color.RGBA, active, hovered, disabled bool) {
@@ -108,16 +109,16 @@ func drawRockTile(dst *ebiten.Image, px, py float32) {
 	cx := px + TileSize/2
 	cy := py + TileSize/2
 	// Soft drop shadow
-	vector.DrawFilledRect(dst, px+5, py+6, TileSize-7, TileSize-7, rgba(2, 4, 10, 145), false)
+	fillRectFast(dst, px+5, py+6, TileSize-7, TileSize-7, rgba(2, 4, 10, 145))
 	// Recessed dark obsidian base
-	vector.DrawFilledRect(dst, px+3, py+3, TileSize-6, TileSize-6, rgba(22, 28, 46, 255), false)
+	fillRectFast(dst, px+3, py+3, TileSize-6, TileSize-6, rgba(22, 28, 46, 255))
 	// Elevated faceted crystal center
-	vector.DrawFilledRect(dst, px+7, py+6, TileSize-14, TileSize-14, rgba(36, 46, 74, 255), false)
+	fillRectFast(dst, px+7, py+6, TileSize-14, TileSize-14, rgba(36, 46, 74, 255))
 	// Top-left bevel highlight & bottom-right deep shadow
-	vector.StrokeLine(dst, px+3, py+3, px+TileSize-3, py+3, 1.4, rgba(102, 128, 182, 220), false)
-	vector.StrokeLine(dst, px+3, py+3, px+3, py+TileSize-3, 1.4, rgba(84, 108, 158, 210), false)
-	vector.StrokeLine(dst, px+3, py+TileSize-3, px+TileSize-3, py+TileSize-3, 1.4, rgba(16, 20, 34, 240), false)
-	vector.StrokeLine(dst, px+TileSize-3, py+3, px+TileSize-3, py+TileSize-3, 1.4, rgba(16, 20, 34, 240), false)
+	fillRectFast(dst, px+3, py+2.3, TileSize-6, 1.4, rgba(102, 128, 182, 220))
+	fillRectFast(dst, px+2.3, py+3, 1.4, TileSize-6, rgba(84, 108, 158, 210))
+	fillRectFast(dst, px+3, py+TileSize-3.7, TileSize-6, 1.4, rgba(16, 20, 34, 240))
+	fillRectFast(dst, px+TileSize-3.7, py+3, 1.4, TileSize-6, rgba(16, 20, 34, 240))
 	// Facet ridges
 	drawAALine(dst, px+4, py+4, cx-3, cy-4, 1.2, rgba(124, 154, 212, 200))
 	drawAALine(dst, px+TileSize-4, py+4, cx+4, cy-3, 1.1, rgba(92, 116, 170, 180))
@@ -133,8 +134,8 @@ func drawSpawnPortal(dst *ebiten.Image, px, py float32, animTick int) {
 	pulse := float32(0.5 + 0.5*math.Sin(t*0.09))
 
 	drawGlowOrb(dst, cx, cy, TileSize*0.82, ColSpawn, 0.28+pulse*0.16)
-	vector.DrawFilledRect(dst, px+2, py+2, TileSize-4, TileSize-4, rgba(6, 30, 48, 200), false)
-	vector.StrokeRect(dst, px+2, py+2, TileSize-4, TileSize-4, 1.2, withAlpha(ColSpawn, 110), false)
+	fillRectFast(dst, px+2, py+2, TileSize-4, TileSize-4, rgba(6, 30, 48, 200))
+	strokeRectFast(dst, px+2, py+2, TileSize-4, TileSize-4, 1.2, withAlpha(ColSpawn, 110))
 
 	drawRegularPoly(dst, cx, cy, 15+pulse*2.2, 6, t*0.038, withAlpha(ColSpawn, 215), 1.8)
 	drawRegularPoly(dst, cx, cy, 10-pulse*1.4, 4, -t*0.068, rgba(190, 250, 255, 220), 1.4)
@@ -158,8 +159,8 @@ func drawFortressCore(dst *ebiten.Image, px, py float32, animTick int, hp, maxHP
 	if hp <= 0 {
 		flicker := float32(0.45 + 0.45*math.Sin(t*0.26))
 		drawGlowOrb(dst, cx, cy, TileSize*0.85, ColBlocked, 0.25+flicker*0.28)
-		vector.DrawFilledRect(dst, px+2, py+2, TileSize-4, TileSize-4, rgba(32, 8, 14, 235), false)
-		vector.StrokeRect(dst, px+2, py+2, TileSize-4, TileSize-4, 1.8, withAlpha(ColBlocked, 210), false)
+		fillRectFast(dst, px+2, py+2, TileSize-4, TileSize-4, rgba(32, 8, 14, 235))
+		strokeRectFast(dst, px+2, py+2, TileSize-4, TileSize-4, 1.8, withAlpha(ColBlocked, 210))
 		// Shattered red X + jagged crack lines
 		drawAALine(dst, px+7, py+7, px+TileSize-7, py+TileSize-7, 2.8, ColBlocked)
 		drawAALine(dst, px+TileSize-7, py+7, px+7, py+TileSize-7, 2.8, ColBlocked)
@@ -186,8 +187,8 @@ func drawFortressCore(dst *ebiten.Image, px, py float32, animTick int, hp, maxHP
 	pulse := float32(0.5 + 0.5*math.Sin(t*pulseSpeed))
 
 	drawGlowOrb(dst, cx, cy, TileSize*0.9, coreCol, 0.32+pulse*0.2)
-	vector.DrawFilledRect(dst, px+2, py+2, TileSize-4, TileSize-4, rgba(40, 10, 30, 210), false)
-	vector.StrokeRect(dst, px+2, py+2, TileSize-4, TileSize-4, 1.2, withAlpha(coreCol, 120), false)
+	fillRectFast(dst, px+2, py+2, TileSize-4, TileSize-4, rgba(40, 10, 30, 210))
+	strokeRectFast(dst, px+2, py+2, TileSize-4, TileSize-4, 1.2, withAlpha(coreCol, 120))
 
 	drawRegularPoly(dst, cx, cy, 15.5+pulse*1.8, 6, t*0.025, coreCol, 2.0)
 	drawRegularPoly(dst, cx, cy, 10.5, 3, -t*0.05, rgba(255, 205, 232, 225), 1.6)
@@ -282,8 +283,8 @@ func drawTowerIcon(dst *ebiten.Image, kind sim.TowerKind, cx, cy, scale float32,
 	switch kind {
 	case sim.TowerWall:
 		half := 13 * scale
-		vector.DrawFilledRect(dst, cx-half, cy-half, half*2, half*2, fill, false)
-		vector.StrokeRect(dst, cx-half, cy-half, half*2, half*2, 1.8, c, false)
+		fillRectFast(dst, cx-half, cy-half, half*2, half*2, fill)
+		strokeRectFast(dst, cx-half, cy-half, half*2, half*2, 1.8, c)
 		drawRegularPoly(dst, cx, cy, 5*scale, 4, 0, c, 1.5)
 	case sim.TowerPulse:
 		r := 13 * scale
@@ -357,8 +358,8 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 	// Recessed mechanical mounting socket (makes towers feel physically seated into the deck!)
 	if t.Kind != sim.TowerWall {
 		pad := 18.0 * scale
-		vector.DrawFilledRect(dst, cx-pad, cy-pad, pad*2, pad*2, rgba(7, 10, 18, 210), false)
-		vector.StrokeRect(dst, cx-pad, cy-pad, pad*2, pad*2, 1.0, rgba(38, 52, 82, 180), false)
+		fillRectFast(dst, cx-pad, cy-pad, pad*2, pad*2, rgba(7, 10, 18, 210))
+		strokeRectFast(dst, cx-pad, cy-pad, pad*2, pad*2, 1.0, rgba(38, 52, 82, 180))
 		// Lv3 Overclocked outer energy ring on socket
 		if t.Level >= 3 {
 			drawSegmentedRing(dst, cx, cy, 19.2*scale, 8, float64(g.animTick)*0.02, withAlpha(ColGold, 165), 1.4)
@@ -374,25 +375,24 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 			if nt, ok := board.Towers[nc]; ok && nt.Kind == sim.TowerWall {
 				nx := cx + float32(d.X)*TileSize*0.5
 				ny := cy + float32(d.Y)*TileSize*0.5
-				vector.StrokeLine(dst, cx, cy, nx, ny, 12, rgba(16, 22, 38, 240), false)
+				if d.X != 0 {
+					x0 := cx
+					if nx < x0 {
+						x0 = nx
+					}
+					fillRectFast(dst, x0, cy-6, TileSize*0.5, 12, rgba(16, 22, 38, 240))
+				} else {
+					y0 := cy
+					if ny < y0 {
+						y0 = ny
+					}
+					fillRectFast(dst, cx-6, y0, 12, TileSize*0.5, rgba(16, 22, 38, 240))
+				}
 				drawAALine(dst, cx, cy, nx, ny, 3.0, withAlpha(c, 185))
 			}
 		}
-		half := (TileSize/2 - 5) * scale
-		// Ground drop shadow
-		vector.DrawFilledRect(dst, cx-half+2, cy-half+3, half*2, half*2, rgba(2, 4, 10, 160), false)
-		// Armored cyber plate + top-left metallic highlight
-		vector.DrawFilledRect(dst, cx-half, cy-half, half*2, half*2, darkFill, false)
-		vector.DrawFilledRect(dst, cx-half+4, cy-half+4, half*2-8, half*2-8, midFill, false)
-		vector.StrokeRect(dst, cx-half, cy-half, half*2, half*2, 1.8, c, false)
-		vector.StrokeLine(dst, cx-half+1, cy-half+1, cx+half-1, cy-half+1, 1.4, withAlpha(rgba(255, 255, 255, 255), 110), false)
-		bOff := half - 3.5
-		rivetCol := rgba(220, 245, 255, 210)
-		drawAACircle(dst, cx-bOff, cy-bOff, 1.6, rivetCol)
-		drawAACircle(dst, cx-bOff, cy+bOff, 1.6, rivetCol)
-		drawAACircle(dst, cx+bOff, cy-bOff, 1.6, rivetCol)
-		drawAACircle(dst, cx+bOff, cy+bOff, 1.6, rivetCol)
-		drawRegularPoly(dst, cx, cy, 5.2*scale, 4, 0, c, 1.6)
+		// Pre-baked 44x44 armored cyber-wall sprite (1 batched DrawImage instead of 14!)
+		drawWallSprite(dst, t.ColorIdx, cx, cy, scale)
 
 	case sim.TowerPulse:
 		rBase := 14.5 * scale
@@ -422,9 +422,6 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 		drawAACircle(dst, cx, cy, 7.2*scale, midFill)
 		drawAACircleStroke(dst, cx, cy, 7.2*scale, 1.7, c)
 		drawAACircle(dst, cx, cy, 3.0*scale, rgba(255, 255, 255, 245))
-		if recoil > 0.55 {
-			drawGlowOrb(dst, cx+cosA*16, cy+sinA*16, 11*recoil, c, 0.78)
-		}
 
 	case sim.TowerFrost:
 		rot := float64(g.animTick) * 0.032
@@ -440,7 +437,6 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 			oy := cy + float32(sa)*14.2*scale
 			drawRegularPoly(dst, ox, oy, 2.6, 4, a, rgba(215, 252, 255, 235), 1.3)
 		}
-		drawGlowOrb(dst, cx, cy, (9+recoil*13)*scale, ColFrostAura, 0.42+recoil*0.35)
 		drawAACircle(dst, cx, cy, 3.8*scale, rgba(235, 255, 255, 250))
 
 	case sim.TowerMortar:
@@ -468,7 +464,6 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 
 		drawAACircle(dst, cx, cy, 7.2*scale, midFill)
 		drawAACircleStroke(dst, cx, cy, 7.2*scale, 1.7, ColWarn)
-		drawGlowOrb(dst, cx, cy, (6+charge*6)*scale, ColWarn, 0.28+charge*0.4)
 		drawAACircle(dst, cx, cy, (2.2+charge*2.1)*scale, rgba(255, 242, 200, 250))
 
 	case sim.TowerSniper:
@@ -500,9 +495,6 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 		}
 		drawAALine(dst, cx-cosA*kick, cy-sinA*kick, cx+cosA*(railLen-2), cy+sinA*(railLen-2), 1.4, rgba(255, 255, 255, 235))
 		drawAACircle(dst, cx, cy, 4.2*scale, rgba(255, 255, 255, 240))
-		if recoil > 0.4 {
-			drawGlowOrb(dst, cx+cosA*18, cy+sinA*18, 15*recoil, rgba(255, 255, 255, 255), 0.85)
-		}
 	}
 
 	// Upgrade level pips (2 or 3 crisp gold stars/dots)
@@ -514,10 +506,7 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 		}
 	}
 
-	// Brief damage flash when struck mid-wave + persistent HP bar when damaged!
-	if g.replaying && g.replayRunner != nil && t.LastHitTick > 0 && g.replayRunner.Tick-t.LastHitTick <= 2 {
-		drawGlowOrb(dst, cx, cy, 18, ColBlocked, 0.5)
-	}
+	// Persistent HP bar when damaged!
 	if t.MaxHP > 0 && t.HP < t.MaxHP {
 		hpFrac := float32(t.HP) / float32(t.MaxHP)
 		if hpFrac < 0 {
@@ -538,20 +527,64 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 		bw := float32(TileSize - 10)
 		bx := px + 5
 		by := py + 2.5
-		vector.DrawFilledRect(dst, bx-1, by-1, bw+2, 5.2, rgba(6, 9, 16, 225), false)
-		vector.DrawFilledRect(dst, bx, by, bw*hpFrac, 3.2, hpCol, false)
+		fillRectFast(dst, bx-1, by-1, bw+2, 5.2, rgba(6, 9, 16, 225))
+		fillRectFast(dst, bx, by, bw*hpFrac, 3.2, hpCol)
 	}
 
-	// EMP Jammed electrical overlay when disrupted by a Disruptor/Boss!
+	// EMP Jammed electrical overlay lines when disrupted by a Disruptor/Boss!
 	if t.StunTicks > 0 {
 		empCol := rgba(206, 118, 255, 230)
-		drawGlowOrb(dst, cx, cy, 18, empCol, 0.35)
 		jitter := float32((g.animTick*7+t.ID*13)%9) - 4
 		drawAALine(dst, cx-12, cy-8, cx+jitter*0.7, cy, 1.8, empCol)
 		drawAALine(dst, cx+jitter*0.7, cy, cx+12, cy+8, 1.8, rgba(245, 220, 255, 235))
 		drawAALine(dst, cx+10, cy-10, cx-jitter*0.6, cy+2, 1.5, empCol)
-		vector.DrawFilledRect(dst, cx-12, py+2, 24, 12, rgba(26, 10, 44, 215), false)
+		fillRectFast(dst, cx-12, py+2, 24, 12, rgba(26, 10, 44, 215))
 		ebitenutil.DebugPrintAt(dst, "EMP", int(cx)-9, int(py)+2)
+	}
+}
+
+// drawTowerOverGlow batches all additive BlendLighter tower muzzle/core/hit/EMP glows in one pass.
+func (g *Game) drawTowerOverGlow(dst *ebiten.Image, t *sim.Tower, sx, sy float32) {
+	coord := sim.Coord{X: t.X, Y: t.Y}
+	scale := g.fx.BuildScale(coord)
+	cx := float32(GridX+t.X*TileSize+TileSize/2) + sx
+	cy := float32(GridY+t.Y*TileSize+TileSize/2) + sy
+	c := PlayerColor(t.ColorIdx)
+
+	recoil := float32(0)
+	if g.replaying && g.replayRunner != nil && t.FiredTick > 0 && g.replayRunner.Tick-t.FiredTick < 7 {
+		recoil = 1.0 - float32(g.replayRunner.Tick-t.FiredTick)/7.0
+	}
+
+	switch t.Kind {
+	case sim.TowerPulse:
+		if recoil > 0.55 {
+			aim := g.fx.towerAngle[coord]
+			s, cs := math.Sincos(aim)
+			drawGlowOrb(dst, cx+float32(cs)*16, cy+float32(s)*16, 11*recoil, c, 0.78)
+		}
+	case sim.TowerFrost:
+		drawGlowOrb(dst, cx, cy, (9+recoil*13)*scale, ColFrostAura, 0.42+recoil*0.35)
+	case sim.TowerMortar:
+		spec := sim.TowerSpecs[sim.TowerMortar]
+		charge := float32(1.0)
+		if spec.Cooldown > 0 && t.Cooldown > 0 {
+			charge = 1.0 - float32(t.Cooldown)/float32(spec.Cooldown)
+		}
+		drawGlowOrb(dst, cx, cy, (6+charge*6)*scale, ColWarn, 0.28+charge*0.4)
+	case sim.TowerSniper:
+		if recoil > 0.4 {
+			aim := g.fx.towerAngle[coord]
+			s, cs := math.Sincos(aim)
+			drawGlowOrb(dst, cx+float32(cs)*18, cy+float32(s)*18, 15*recoil, rgba(255, 255, 255, 255), 0.85)
+		}
+	}
+
+	if g.replaying && g.replayRunner != nil && t.LastHitTick > 0 && g.replayRunner.Tick-t.LastHitTick <= 2 {
+		drawGlowOrb(dst, cx, cy, 18, ColBlocked, 0.5)
+	}
+	if t.StunTicks > 0 {
+		drawGlowOrb(dst, cx, cy, 18, rgba(206, 118, 255, 230), 0.35)
 	}
 }
 
@@ -565,10 +598,25 @@ func (g *Game) drawEnemyUnderGlow(dst *ebiten.Image, wr *sim.WaveRunner, e *sim.
 	glowRad := float32(13)
 	if e.Kind == sim.EnemyBoss {
 		glowRad = 28
+		rot := float64(g.animTick) * 0.045
+		for i := 0; i < 3; i++ {
+			da := rot*2.2 + float64(i)*2*math.Pi/3
+			s, cs := math.Sincos(da)
+			drawGlowOrb(dst, ix+float32(cs)*23.5, iy+float32(s)*23.5, 5.5, ColGold, 0.45)
+		}
 	} else if e.Kind == sim.EnemyBrute {
 		glowRad = 18
 	} else if e.Kind == sim.EnemySwarm {
 		glowRad = 10
+	} else if e.Kind == sim.EnemyRunner {
+		dx := float64(e.XFP - e.PrevXFP)
+		dy := float64(e.YFP - e.PrevYFP)
+		ang := 0.0
+		if dx*dx+dy*dy > 1 {
+			ang = math.Atan2(dy, dx)
+		}
+		s, cs := math.Sincos(ang)
+		drawGlowOrb(dst, ix-float32(cs)*4.5, iy-float32(s)*4.5, 6.5, rgba(255, 160, 80, 255), 0.45)
 	}
 	drawGlowOrb(dst, ix, iy, glowRad, col, 0.28)
 }
@@ -624,7 +672,6 @@ func (g *Game) drawDetailedEnemy(dst *ebiten.Image, wr *sim.WaveRunner, e *sim.E
 		drawAALine(dst, rX, rY, tipX, tipY, 2.2, col)
 		drawAALine(dst, lX, lY, tailX, tailY, 1.5, withAlpha(col, 185))
 		drawAALine(dst, rX, rY, tailX, tailY, 1.5, withAlpha(col, 185))
-		drawGlowOrb(dst, tailX, tailY, 6.5, rgba(255, 160, 80, 255), 0.45)
 		drawAACircle(dst, ix, iy, 2.8, rgba(255, 235, 240, 240))
 
 	case sim.EnemyBrute:
@@ -666,7 +713,6 @@ func (g *Game) drawDetailedEnemy(dst *ebiten.Image, wr *sim.WaveRunner, e *sim.E
 			da := rot*2.2 + float64(i)*2*math.Pi/3
 			ox := ix + float32(math.Cos(da))*23.5
 			oy := iy + float32(math.Sin(da))*23.5
-			drawGlowOrb(dst, ox, oy, 5.5, ColGold, 0.45)
 			drawRegularPoly(dst, ox, oy, 3.2, 4, da, ColGold, 1.5)
 		}
 	}
@@ -679,7 +725,7 @@ func (g *Game) drawDetailedEnemy(dst *ebiten.Image, wr *sim.WaveRunner, e *sim.E
 		drawRegularPoly(dst, ix, iy, rad, 6, float64(g.animTick)*0.08, withAlpha(ColFrostAura, 200), 1.4)
 	}
 
-	// Crisp HP bar with subtle backing
+	// Crisp HP bar with subtle backing (fillRectFast keeps everything in the FilterLinear batch!)
 	bw := float32(22)
 	by := iy - 18
 	if e.Kind == sim.EnemyBoss {
@@ -700,8 +746,8 @@ func (g *Game) drawDetailedEnemy(dst *ebiten.Image, wr *sim.WaveRunner, e *sim.E
 	if ratio < 0.25 {
 		hpCol = ColBlocked
 	}
-	vector.DrawFilledRect(dst, ix-bw/2-1, by-1, bw+2, 5.0, rgba(6, 9, 16, 220), false)
-	vector.DrawFilledRect(dst, ix-bw/2, by, bw*ratio, 3.0, hpCol, false)
+	fillRectFast(dst, ix-bw/2-1, by-1, bw+2, 5.0, rgba(6, 9, 16, 220))
+	fillRectFast(dst, ix-bw/2, by, bw*ratio, 3.0, hpCol)
 	// Kinetic shield bar directly above HP bar when active (Brutes & Bosses)
 	if e.ShieldHP > 0 {
 		sMax := e.MaxHP / 4
@@ -712,7 +758,7 @@ func (g *Game) drawDetailedEnemy(dst *ebiten.Image, wr *sim.WaveRunner, e *sim.E
 		if sRatio > 1 {
 			sRatio = 1
 		}
-		vector.DrawFilledRect(dst, ix-bw/2, by-4.5, bw*sRatio, 2.5, rgba(110, 228, 255, 235), false)
+		fillRectFast(dst, ix-bw/2, by-4.5, bw*sRatio, 2.5, rgba(110, 228, 255, 235))
 	}
 }
 
@@ -766,6 +812,30 @@ func drawFlankPath(dst *ebiten.Image, mainPath, flankPath []sim.Coord, animTick 
 	drawAACircle(dst, cx, cy, 2.8, rgba(255, 225, 160, 235))
 }
 
+func (g *Game) drawProjectileGlow(dst *ebiten.Image, p *sim.Projectile, alpha float32, sx, sy float32) {
+	px := lerpF(fpToScreen(p.PrevXFP, GridX), fpToScreen(p.XFP, GridX), alpha) + sx
+	py := lerpF(fpToScreen(p.PrevYFP, GridY), fpToScreen(p.YFP, GridY), alpha) + sy
+	if p.Kind == sim.TowerMortar {
+		fx := fpToScreen(p.FromXFP, GridX) + sx
+		fy := fpToScreen(p.FromYFP, GridY) + sy
+		tx := fpToScreen(p.TargetX, GridX) + sx
+		ty := fpToScreen(p.TargetY, GridY) + sy
+		total := math.Hypot(float64(tx-fx), float64(ty-fy))
+		cur := math.Hypot(float64(px-fx), float64(py-fy))
+		prog := float32(0)
+		if total > 1 {
+			prog = float32(cur / total)
+			if prog > 1 {
+				prog = 1
+			}
+		}
+		arcHeight := float32(4.0*prog*(1.0-prog)) * 34.0
+		drawGlowOrb(dst, px, py-arcHeight, 14, ColWarn, 0.65)
+		return
+	}
+	drawGlowOrb(dst, px, py, 9, PlayerColor(p.ColorIdx), 0.55)
+}
+
 func (g *Game) drawDetailedProjectile(dst *ebiten.Image, p *sim.Projectile, alpha float32, sx, sy float32) {
 	px := lerpF(fpToScreen(p.PrevXFP, GridX), fpToScreen(p.XFP, GridX), alpha) + sx
 	py := lerpF(fpToScreen(p.PrevYFP, GridY), fpToScreen(p.YFP, GridY), alpha) + sy
@@ -791,7 +861,6 @@ func (g *Game) drawDetailedProjectile(dst *ebiten.Image, p *sim.Projectile, alph
 		drawAACircleStroke(dst, tx, ty, 5+(1-prog)*9, 1.0, withAlpha(ColWarn, 95))
 
 		syShell := py - arcHeight
-		drawGlowOrb(dst, px, syShell, 14, ColWarn, 0.65)
 		drawAACircle(dst, px, syShell, 4.8, ColWarn)
 		drawAACircleStroke(dst, px, syShell, 6.4, 1.4, c)
 		drawAACircle(dst, px, syShell, 2.2, rgba(255, 245, 210, 255))
@@ -801,7 +870,6 @@ func (g *Game) drawDetailedProjectile(dst *ebiten.Image, p *sim.Projectile, alph
 
 	prevX := fpToScreen(p.PrevXFP, GridX) + sx
 	prevY := fpToScreen(p.PrevYFP, GridY) + sy
-	drawGlowOrb(dst, px, py, 9, c, 0.55)
 	drawAALine(dst, prevX, prevY, px, py, 3.2, withAlpha(c, 215))
 	drawAALine(dst, prevX, prevY, px, py, 1.4, rgba(255, 255, 255, 245))
 	drawAACircle(dst, px, py, 2.5, rgba(255, 255, 255, 255))

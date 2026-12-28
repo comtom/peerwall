@@ -41,9 +41,13 @@ const (
 	sfxCount
 )
 
+const sfxPoolVoices = 2
+
 type SFXEngine struct {
 	ctx        *audio.Context
 	bank       [sfxCount][]byte
+	pool       [sfxCount][sfxPoolVoices]*audio.Player
+	poolCursor [sfxCount]int
 	lastPlayed [sfxCount]int
 	cooldowns  [sfxCount]int
 	volumes    [sfxCount]float64
@@ -104,6 +108,18 @@ func NewSFXEngine() *SFXEngine {
 	e.volumes[SfxError] = 0.50
 
 	e.synthesizeAll()
+	if e.ctx != nil {
+		for id := SoundID(0); id < sfxCount; id++ {
+			if len(e.bank[id]) == 0 {
+				continue
+			}
+			for v := 0; v < sfxPoolVoices; v++ {
+				p := e.ctx.NewPlayerFromBytes(e.bank[id])
+				p.SetVolume(e.MasterVol * e.volumes[id])
+				e.pool[id][v] = p
+			}
+		}
+	}
 	return e
 }
 
@@ -114,13 +130,20 @@ func (e *SFXEngine) Play(id SoundID, tick int) {
 	if tick-e.lastPlayed[id] < e.cooldowns[id] {
 		return
 	}
-	data := e.bank[id]
-	if len(data) == 0 {
-		return
+	slot := e.poolCursor[id]
+	e.poolCursor[id] = (slot + 1) % sfxPoolVoices
+	p := e.pool[id][slot]
+	if p == nil {
+		data := e.bank[id]
+		if len(data) == 0 {
+			return
+		}
+		p = e.ctx.NewPlayerFromBytes(data)
+		e.pool[id][slot] = p
 	}
 	e.lastPlayed[id] = tick
-	p := e.ctx.NewPlayerFromBytes(data)
 	p.SetVolume(e.MasterVol * e.volumes[id])
+	_ = p.Rewind()
 	p.Play()
 }
 

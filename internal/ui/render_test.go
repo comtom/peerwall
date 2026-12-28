@@ -459,3 +459,40 @@ func TestDisconnectDetectionLeaveAndTimeout(t *testing.T) {
 	}
 }
 
+func TestStartReplayUnselectsUnit(t *testing.T) {
+	roomID := "unselect-wave-start"
+	id := sim.GenerateIdentity()
+	room := sim.NewRoomState(roomID, 42)
+	p := sim.PlayerInfo{PubKey: id.PubKeyHex, Name: "Alice", ColorIdx: 0, JoinedWave: 1, Seq: 1}
+	p.Sign(roomID, id)
+	room.Players[p.PubKey] = p
+
+	g := &Game{
+		transport: &stubTransport{},
+		idStore:   &stubIdentityStore{id: id, name: "Alice"},
+		identity:  id,
+		inLobby:   false,
+		nameInput: "Alice",
+		roomInput: roomID,
+		room:      room,
+		snap:      sim.ReduceRoomState(room),
+		fx:        NewFXManager(),
+		sfx:       &SFXEngine{Muted: true},
+	}
+
+	// Build a turret (which selects it), then mark Ready so Wave 1 launches & replay starts.
+	g.tool = ToolPulse
+	g.handleGridClick(sim.Coord{X: 18, Y: 5})
+	if g.selectedTile == nil {
+		t.Fatalf("expected built unit to be selected during build phase")
+	}
+
+	g.toggleReady()
+	if !g.replaying {
+		t.Fatalf("expected Wave 1 replay to start after marking Ready")
+	}
+	if g.selectedTile != nil {
+		t.Fatalf("expected selectedTile to be cleared when wave starts, got %+v", g.selectedTile)
+	}
+}
+

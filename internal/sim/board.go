@@ -1,6 +1,8 @@
 package sim
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"sort"
 )
@@ -578,12 +580,123 @@ type WorldSnapshot struct {
 	LaunchStatus      WaveLaunchStatus
 }
 
+// WaveCheckpoint caches the deterministic board state right after CompletedWave so
+// build-phase edits on wave W+1 don't re-simulate waves 1..W on every click.
+type WaveCheckpoint struct {
+	CompletedWave    int
+	HistoryDigest    [32]byte
+	BoardAfter       *Board
+	LastWaveBoardPre *Board
+	LastWavePlayers  int
+	LastOutcome      *WaveOutcome
+	AllOutcomes      []*WaveOutcome
+}
+
+func waveHistoryDigest(room *RoomState, uptoWave int) [32]byte {
+	h := sha256.New()
+	var buf [8]byte
+	writeU64 := func(v uint64) {
+		binary.LittleEndian.PutUint64(buf[:], v)
+		_, _ = h.Write(buf[:])
+	}
+	writeStr := func(s string) {
+		writeU64(uint64(len(s)))
+		_, _ = h.Write([]byte(s))
+	}
+
+	writeStr(room.RoomID)
+	writeU64(room.Epoch)
+	writeU64(room.Seed)
+	writeU64(uint64(room.MaxPlayers))
+	writeU64(uint64(uptoWave))
+
+	leftAt := room.EffectiveLeftWaves()
+	pks := sortedPlayerKeys(room.Players)
+	for _, pk := range pks {
+		p := room.Players[pk]
+		if p.JoinedWave > uptoWave {
+			continue
+		}
+		writeStr(pk)
+		writeU64(uint64(p.ColorIdx))
+		writeU64(uint64(p.JoinedWave))
+		lw := leftAt[pk]
+		if lw > uptoWave {
+			lw = 0
+		}
+		writeU64(uint64(lw))
+	}
+
+	for w := 1; w <= uptoWave; w++ {
+		writeU64(uint64(w))
+		wm := room.Waves[w]
+		if len(wm) == 0 {
+			writeU64(0)
+			continue
+		}
+		wpKeys := make([]string, 0, len(wm))
+		for pk := range wm {
+			wpKeys = append(wpKeys, pk)
+		}
+		sort.Strings(wpKeys)
+		writeU64(uint64(len(wpKeys)))
+		for _, pk := range wpKeys {
+			plan := wm[pk]
+			writeStr(pk)
+			writeU64(plan.Rev)
+			if plan.Ready {
+				writeU64(1)
+			} else {
+				writeU64(0)
+			}
+			if plan.ForceLaunch {
+				writeU64(1)
+			} else {
+				writeU64(0)
+			}
+			writeU64(uint64(len(plan.Actions)))
+			for _, a := range plan.Actions {
+				writeStr(string(a.Kind))
+				writeU64(uint64(a.X))
+				writeU64(uint64(a.Y))
+				writeStr(string(a.Tower))
+			}
+		}
+	}
+
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
 // ReduceRoomState deterministically replays the CRDT RoomState from Wave 1 up to the active build wave.
 func ReduceRoomState(room *RoomState) *WorldSnapshot {
+	snap, _ := ReduceRoomStateWithCache(room, nil)
+	return snap
+}
+
+// ReduceRoomStateWithCache produces the exact same WorldSnapshot as ReduceRoomState while
+// reusing a validated post-wave checkpoint when earlier waves haven't changed.
+func ReduceRoomStateWithCache(room *RoomState, cp *WaveCheckpoint) (*WorldSnapshot, *WaveCheckpoint) {
 	board := NewBoard(room.Seed)
 	snap := &WorldSnapshot{
 		CurrentWave: 1,
 		ActivePings: make(map[string]MapPing),
+	}
+	startWave := 1
+	nextCP := cp
+
+	if cp != nil && cp.CompletedWave > 0 && cp.BoardAfter != nil &&
+		waveHistoryDigest(room, cp.CompletedWave) == cp.HistoryDigest {
+		board = cp.BoardAfter.Clone()
+		snap.LastWaveBoardPre = cp.LastWaveBoardPre
+		snap.LastWavePlayers = cp.LastWavePlayers
+		snap.LastCompletedWave = cp.CompletedWave
+		snap.LastOutcome = cp.LastOutcome
+		snap.AllOutcomes = append([]*WaveOutcome(nil), cp.AllOutcomes...)
+		startWave = cp.CompletedWave + 1
+	} else {
+		nextCP = nil
 	}
 
 	// Ensure wave-1 players have starting gold.
@@ -634,7 +747,7 @@ func ReduceRoomState(room *RoomState) *WorldSnapshot {
 	}
 
 	const maxSafeWaves = 200
-	for wave := 1; wave <= maxSafeWaves; wave++ {
+	for wave := startWave; wave <= maxSafeWaves; wave++ {
 		ensurePlayerGold(wave)
 		applyWavePlans(wave)
 
@@ -652,7 +765,7 @@ func ReduceRoomState(room *RoomState) *WorldSnapshot {
 				}
 			}
 			finalizeSnap()
-			return snap
+			return snap, nextCP
 		}
 
 		// Save pre-wave snapshot for replay, then run deterministic wave simulation!
@@ -698,7 +811,7 @@ func ReduceRoomState(room *RoomState) *WorldSnapshot {
 			snap.BuildBoard = board
 			snap.LaunchStatus = launch
 			finalizeSnap()
-			return snap
+			return snap, nextCP
 		}
 
 		// Balanced co-op wave income (+15% credits boost so repairs & upgrades feel snappy)
@@ -707,9 +820,19 @@ func ReduceRoomState(room *RoomState) *WorldSnapshot {
 		for _, p := range room.ActivePlayers(wave) {
 			board.Gold[p.PubKey] += waveIncome
 		}
+
+		nextCP = &WaveCheckpoint{
+			CompletedWave:    wave,
+			HistoryDigest:    waveHistoryDigest(room, wave),
+			BoardAfter:       board.Clone(),
+			LastWaveBoardPre: preBoard,
+			LastWavePlayers:  activeCount,
+			LastOutcome:      outcome,
+			AllOutcomes:      append([]*WaveOutcome(nil), snap.AllOutcomes...),
+		}
 	}
 
 	snap.BuildBoard = board
 	finalizeSnap()
-	return snap
+	return snap, nextCP
 }
