@@ -1151,6 +1151,9 @@ func (wr *WaveRunner) enemyFlowDist(e *Enemy) int {
 }
 
 func (wr *WaveRunner) findEnemy(id int) *Enemy {
+	if id >= 1 && id <= len(wr.Enemies) && wr.Enemies[id-1].ID == id {
+		return wr.Enemies[id-1]
+	}
 	for _, e := range wr.Enemies {
 		if e.ID == id {
 			return e

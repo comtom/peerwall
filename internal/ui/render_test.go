@@ -439,5 +439,23 @@ func TestDisconnectDetectionLeaveAndTimeout(t *testing.T) {
 	if pCLeft.LeftWave != 1 || !pCLeft.Verify(roomID) {
 		t.Fatalf("expected signed LeftWave=1 on LeaveRoom, got %+v", pCLeft)
 	}
+
+	// Pure heartbeat Seq bump must NOT trigger a full gameplay re-simulation.
+	beforeHB := room.Clone()
+	afterHB := room.Clone()
+	p := afterHB.Players[idB.PubKeyHex]
+	p.Seq++
+	p.Sign(roomID, idB)
+	afterHB.Players[idB.PubKeyHex] = p
+	if roomGameplayChanged(beforeHB, afterHB) {
+		t.Fatalf("expected pure heartbeat Seq bump to return roomGameplayChanged=false")
+	}
+	p.LeftWave = 1
+	p.Seq++
+	p.Sign(roomID, idB)
+	afterHB.Players[idB.PubKeyHex] = p
+	if !roomGameplayChanged(beforeHB, afterHB) {
+		t.Fatalf("expected LeftWave change to return roomGameplayChanged=true")
+	}
 }
 

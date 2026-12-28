@@ -131,13 +131,14 @@ func drawRegularPoly(dst *ebiten.Image, cx, cy, radius float32, sides int, rot f
 	if sides < 3 {
 		return
 	}
+	step := 2 * math.Pi / float64(sides)
 	var prevX, prevY float32
 	for i := 0; i <= sides; i++ {
-		ang := rot + float64(i)*2*math.Pi/float64(sides)
-		x := cx + float32(math.Cos(ang))*radius
-		y := cy + float32(math.Sin(ang))*radius
+		sinA, cosA := math.Sincos(rot + float64(i)*step)
+		x := cx + float32(cosA)*radius
+		y := cy + float32(sinA)*radius
 		if i > 0 {
-			vector.StrokeLine(dst, prevX, prevY, x, y, strokeW, stroke, true)
+			drawAALine(dst, prevX, prevY, x, y, strokeW, stroke)
 		}
 		prevX, prevY = x, y
 	}

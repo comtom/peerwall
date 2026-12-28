@@ -480,5 +480,41 @@ func TestDisconnectLeftWaveAndPeerEvictionCRDT(t *testing.T) {
 	}
 }
 
+func TestPreviewBuildPathMatchesFullRecompute(t *testing.T) {
+	b := NewBoard(42)
+	owner := PlayerInfo{PubKey: "p1", Name: "P1", ColorIdx: 0, JoinedWave: 1}
+	b.Gold[owner.PubKey] = 1000
+	// Build a partial wall column leaving only (2, 7) open.
+	for y := 0; y < GridH; y++ {
+		if y == 7 {
+			continue
+		}
+		b.ApplyAction(1, owner, Action{Kind: ActionBuild, X: 2, Y: y, Tower: TowerWall})
+	}
+
+	// Blocking (2, 7) must fail.
+	if ok, path := b.PreviewBuildPath(2, 7); ok || path != nil {
+		t.Fatalf("expected sealing last gap (2,7) to fail, got ok=%v pathLen=%d", ok, len(path))
+	}
+
+	// Valid tile (5, 6): fast PreviewBuildPath must match cloned RecomputeFlow byte-for-byte.
+	ok, gotPath := b.PreviewBuildPath(5, 6)
+	clone := b.Clone()
+	clone.Cells[6][5] = CellTower
+	wantOK := clone.RecomputeFlow()
+	if ok != wantOK || mustJSON(t, gotPath) != mustJSON(t, clone.Preview) {
+		t.Fatalf("PreviewBuildPath mismatch: got (%v, %v), want (%v, %v)", ok, gotPath, wantOK, clone.Preview)
+	}
+}
+
+func BenchmarkPreviewBuildPath(b *testing.B) {
+	board := NewBoard(42)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		board.PreviewBuildPath(5, 6)
+	}
+}
+
 
 

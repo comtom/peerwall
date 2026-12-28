@@ -77,7 +77,7 @@ func (g *Game) drawLobby(screen *ebiten.Image) {
 		gy := float32(((i*3 + 2) * 48) % ScreenH)
 		gx := float32(math.Mod(t*2.2+float64(i)*240, float64(ScreenW+120))) - 60
 		drawGlowOrb(screen, gx, gy, 22, c, 0.3)
-		vector.StrokeLine(screen, gx-26, gy, gx+8, gy, 1.8, withAlpha(c, 165), true)
+		drawAALine(screen, gx-26, gy, gx+8, gy, 1.8, withAlpha(c, 165))
 	}
 	g.fx.DrawAmbient(screen, g.animTick)
 
@@ -202,7 +202,7 @@ func (g *Game) drawTopBar(screen *ebiten.Image) {
 	ebitenutil.DebugPrintAt(screen, fmt.Sprintf("GOLD: %dg", myGold), 470, 11)
 
 	// Player roster chips (up to 5 players, spaced neatly before mute button)
-	players := g.room.ActivePlayers(g.snap.CurrentWave)
+	players := g.snap.ActivePlayers
 	wm := g.room.Waves[g.snap.CurrentWave]
 	chipX := float32(566)
 	for _, p := range players {
@@ -220,7 +220,7 @@ func (g *Game) drawTopBar(screen *ebiten.Image) {
 		}
 		drawCyberBox(screen, rect{X: chipX, Y: 8, W: 108, H: 42}, fill, border, accent)
 		drawGlowOrb(screen, chipX+11, 20, 8, c, 0.45)
-		vector.DrawFilledCircle(screen, chipX+11, 20, 4.0, c, true)
+		drawAACircle(screen, chipX+11, 20, 4.0, c)
 		shortName := p.Name
 		if len(shortName) > 8 {
 			shortName = shortName[:8]
@@ -262,9 +262,9 @@ func (g *Game) drawArena(screen *ebiten.Image) {
 	arenaH := float32(sim.GridH * TileSize)
 	sx, sy := g.fx.ShakeX, g.fx.ShakeY
 
-	// Arena frame + cached high-detail radial-lit tactical floor
+	// Arena frame + cached high-detail floor & static rock pillars (1 DrawImage call!)
 	drawCyberBox(screen, rect{X: GridX - 3 + sx, Y: GridY - 3 + sy, W: arenaW + 6, H: arenaH + 6}, rgba(6, 9, 17, 255), ColBorder, ColSpawn)
-	drawArenaFloor(screen, sx, sy)
+	drawArenaMap(screen, board, sx, sy)
 
 	// Drifting ambient cyber motes
 	g.fx.DrawAmbient(screen, g.animTick)
@@ -288,24 +288,16 @@ func (g *Game) drawArena(screen *ebiten.Image) {
 		drawFlankPath(screen, previewPath, board.FlankPreview, g.animTick, sx, sy)
 	}
 
-	// Static environment cells (rocks, portals, core)
+	// Animated portals & fortress core (static rocks are already baked in arenaStaticImg)
 	coreHP := board.CoreHP
 	if g.replaying && g.replayRunner != nil {
 		coreHP = g.replayRunner.CoreHP
 	}
-	for y := 0; y < sim.GridH; y++ {
-		for x := 0; x < sim.GridW; x++ {
-			px := float32(GridX+x*TileSize) + sx
-			py := float32(GridY+y*TileSize) + sy
-			switch board.Cells[y][x] {
-			case sim.CellRock:
-				drawRockTile(screen, px, py)
-			case sim.CellSpawn:
-				drawSpawnPortal(screen, px, py, g.animTick)
-			case sim.CellCore:
-				drawFortressCore(screen, px, py, g.animTick, coreHP, sim.StartCoreHP)
-			}
-		}
+	for _, sc := range sim.SpawnCoords {
+		drawSpawnPortal(screen, float32(GridX+sc.X*TileSize)+sx, float32(GridY+sc.Y*TileSize)+sy, g.animTick)
+	}
+	for _, cc := range sim.CoreCoords {
+		drawFortressCore(screen, float32(GridX+cc.X*TileSize)+sx, float32(GridY+cc.Y*TileSize)+sy, g.animTick, coreHP, sim.StartCoreHP)
 	}
 
 	// Draw ultra-transparent holographic range ring UNDER towers so everything stays crystal clear!
@@ -335,19 +327,23 @@ func (g *Game) drawArena(screen *ebiten.Image) {
 		}
 	}
 
-	// Draw towers (sorted Y then X for crisp deterministic overlap)
-	coords := make([]sim.Coord, 0, len(board.Towers))
-	for c := range board.Towers {
-		coords = append(coords, c)
+	// Draw towers using cached Y-then-X sorted slice (zero allocs/sorts per frame!).
+	// Pass 1 batches all tower ambient glows (BlendLighter); Pass 2 renders tower bodies.
+	var towers []*sim.Tower
+	if g.replaying && g.replayRunner != nil {
+		towers = g.replayRunner.SortedTowers
+	} else {
+		towers = g.sortedBuildTowers
 	}
-	sort.Slice(coords, func(i, j int) bool {
-		if coords[i].Y != coords[j].Y {
-			return coords[i].Y < coords[j].Y
+	for _, t := range towers {
+		if t.HP > 0 {
+			g.drawTowerUnderGlow(screen, t, sx, sy)
 		}
-		return coords[i].X < coords[j].X
-	})
-	for _, c := range coords {
-		g.drawDetailedTower(screen, board, board.Towers[c], sx, sy)
+	}
+	for _, t := range towers {
+		if t.HP > 0 {
+			g.drawDetailedTower(screen, board, t, sx, sy)
+		}
 	}
 
 	// Selection reticle around selected tower
@@ -378,8 +374,8 @@ func (g *Game) drawArena(screen *ebiten.Image) {
 			} else if board.Cells[hy][hx] == sim.CellEmpty {
 				drawGlowOrb(screen, cx, cy, 22, ColBlocked, 0.3)
 				drawCyberBox(screen, rect{X: px + 2, Y: py + 2, W: TileSize - 4, H: TileSize - 4}, withAlpha(ColBlocked, 55), ColBlocked, ColBlocked)
-				vector.StrokeLine(screen, px+10, py+10, px+TileSize-10, py+TileSize-10, 2.2, rgba(255, 220, 225, 235), true)
-				vector.StrokeLine(screen, px+TileSize-10, py+10, px+10, py+TileSize-10, 2.2, rgba(255, 220, 225, 235), true)
+				drawAALine(screen, px+10, py+10, px+TileSize-10, py+TileSize-10, 2.2, rgba(255, 220, 225, 235))
+				drawAALine(screen, px+TileSize-10, py+10, px+10, py+TileSize-10, 2.2, rgba(255, 220, 225, 235))
 				ebitenutil.DebugPrintAt(screen, "PATH BLOCKED", int(px)-14, int(py)-16)
 			}
 		} else if g.tool == ToolPing {
@@ -465,10 +461,12 @@ func drawSegmentedRing(dst *ebiten.Image, cx, cy, rad float32, segments int, rot
 	for i := 0; i < segments; i++ {
 		a1 := rot + float64(i)*step
 		a2 := a1 + step*0.56
-		vector.StrokeLine(dst,
-			cx+float32(math.Cos(a1))*rad, cy+float32(math.Sin(a1))*rad,
-			cx+float32(math.Cos(a2))*rad, cy+float32(math.Sin(a2))*rad,
-			strokeW, col, true)
+		s1, c1 := math.Sincos(a1)
+		s2, c2 := math.Sincos(a2)
+		drawAALine(dst,
+			cx+float32(c1)*rad, cy+float32(s1)*rad,
+			cx+float32(c2)*rad, cy+float32(s2)*rad,
+			strokeW, col)
 	}
 }
 
@@ -493,9 +491,9 @@ func (g *Game) drawReplayEntities(screen *ebiten.Image, sx, sy float32) {
 			x2 := fpToScreen(fx.X2FP, GridX) + sx
 			y2 := fpToScreen(fx.Y2FP, GridY) + sy
 			c := PlayerColor(fx.ColorIdx)
-			vector.StrokeLine(screen, x, y, x2, y2, 7.0*fade+1, withAlpha(c, alpha/3), true)
-			vector.StrokeLine(screen, x, y, x2, y2, 3.0*fade+0.8, withAlpha(c, alpha), true)
-			vector.StrokeLine(screen, x, y, x2, y2, 1.4, rgba(255, 255, 255, alpha), true)
+			drawAALine(screen, x, y, x2, y2, 7.0*fade+1, withAlpha(c, alpha/3))
+			drawAALine(screen, x, y, x2, y2, 3.0*fade+0.8, withAlpha(c, alpha))
+			drawAALine(screen, x, y, x2, y2, 1.4, rgba(255, 255, 255, alpha))
 			drawGlowOrb(screen, x2, y2, 16*fade+4, c, fade*0.75)
 		case "pulse_hit":
 			drawGlowOrb(screen, x, y, 9+prog*9, PlayerColor(fx.ColorIdx), fade*0.55)
@@ -508,10 +506,10 @@ func (g *Game) drawReplayEntities(screen *ebiten.Image, sx, sy float32) {
 			midX := (x+x2)/2 + float32(((g.animTick*11)%13)-6)
 			midY := (y+y2)/2 + float32(((g.animTick*17)%13)-6)
 			empC := rgba(206, 118, 255, alpha)
-			vector.StrokeLine(screen, x, y, midX, midY, 2.4, empC, true)
-			vector.StrokeLine(screen, midX, midY, x2, y2, 2.4, empC, true)
-			vector.StrokeLine(screen, x, y, midX, midY, 1.1, rgba(250, 235, 255, alpha), true)
-			vector.StrokeLine(screen, midX, midY, x2, y2, 1.1, rgba(250, 235, 255, alpha), true)
+			drawAALine(screen, x, y, midX, midY, 2.4, empC)
+			drawAALine(screen, midX, midY, x2, y2, 2.4, empC)
+			drawAALine(screen, x, y, midX, midY, 1.1, rgba(250, 235, 255, alpha))
+			drawAALine(screen, midX, midY, x2, y2, 1.1, rgba(250, 235, 255, alpha))
 		case "enemy_shot":
 			x2 := fpToScreen(fx.X2FP, GridX) + sx
 			y2 := fpToScreen(fx.Y2FP, GridY) + sy
@@ -524,8 +522,8 @@ func (g *Game) drawReplayEntities(screen *ebiten.Image, sx, sy float32) {
 			}
 			tx := lerpF(x, x2, tailP)
 			ty := lerpF(y, y2, tailP)
-			vector.StrokeLine(screen, tx, ty, bx, by, 3.2, rgba(255, 76, 56, alpha), true)
-			vector.StrokeLine(screen, tx, ty, bx, by, 1.3, rgba(255, 225, 160, alpha), true)
+			drawAALine(screen, tx, ty, bx, by, 3.2, rgba(255, 76, 56, alpha))
+			drawAALine(screen, tx, ty, bx, by, 1.3, rgba(255, 225, 160, alpha))
 			drawGlowOrb(screen, bx, by, 9, ColBlocked, fade*0.65)
 		case "tower_boom":
 			rad := float32(fx.RadiusFP) / float32(sim.FP) * TileSize * (0.2 + 0.8*prog)
@@ -537,11 +535,16 @@ func (g *Game) drawReplayEntities(screen *ebiten.Image, sx, sy float32) {
 		}
 	}
 
+	// Pass 1: batch all enemy ambient glows (BlendLighter); Pass 2: enemy bodies.
 	for _, e := range wr.Enemies {
-		if !e.Alive {
-			continue
+		if e.Alive {
+			g.drawEnemyUnderGlow(screen, wr, e, g.replayAlpha, sx, sy)
 		}
-		g.drawDetailedEnemy(screen, wr, e, g.replayAlpha, sx, sy)
+	}
+	for _, e := range wr.Enemies {
+		if e.Alive {
+			g.drawDetailedEnemy(screen, wr, e, g.replayAlpha, sx, sy)
+		}
 	}
 
 	for _, p := range wr.Projectiles {
@@ -701,13 +704,8 @@ func (g *Game) drawSidebar(screen *ebiten.Image) {
 		drawCyberButton(screen, r, txt, ColWarn, active, r.Contains(mx, my), g.replaying)
 	}
 
-	// Count damaged structures to remind teammates before launching next wave!
-	damagedCnt := 0
-	for _, t := range g.snap.BuildBoard.Towers {
-		if t.HP < t.MaxHP {
-			damagedCnt++
-		}
-	}
+	// Cached count of damaged structures to remind teammates before launching next wave!
+	damagedCnt := g.snap.DamagedTowers
 	vector.StrokeLine(screen, SideX+8, 590, SideX+SideW-8, 590, 1, ColBorder, false)
 	ebitenutil.DebugPrintAt(screen, fmt.Sprintf("MAZE LEN: %d", len(board.Preview)), SideX+12, 598)
 	if g.autoReadyCount > 0 {
@@ -791,7 +789,7 @@ func (g *Game) drawBottomBar(screen *ebiten.Image) {
 	}
 
 	// Upcoming Wave Threat Intel panel on far right of bottom bar
-	activeP := len(g.room.ActivePlayers(g.snap.CurrentWave))
+	activeP := len(g.snap.ActivePlayers)
 	if activeP < 1 {
 		activeP = 1
 	}
@@ -874,7 +872,7 @@ func (g *Game) drawWaveSummaryModal(screen *ebiten.Image) {
 		for i, r := range rows {
 			ry := 298 + i*32
 			drawGlowOrb(screen, 404, float32(ry+7), 10, r.col, 0.45)
-			vector.DrawFilledCircle(screen, 404, float32(ry+7), 5.2, r.col, true)
+			drawAACircle(screen, 404, float32(ry+7), 5.2, r.col)
 			ebitenutil.DebugPrintAt(screen, fmt.Sprintf("#%d  %-14s   Total Kills: %-4d   Total Damage: %d", i+1, r.name, r.kills, r.damage), 422, ry)
 		}
 
@@ -929,7 +927,7 @@ func (g *Game) drawWaveSummaryModal(screen *ebiten.Image) {
 	for i, r := range rows {
 		ry := 300 + i*32
 		drawGlowOrb(screen, 412, float32(ry+7), 10, r.col, 0.45)
-		vector.DrawFilledCircle(screen, 412, float32(ry+7), 5.2, r.col, true)
+		drawAACircle(screen, 412, float32(ry+7), 5.2, r.col)
 		ebitenutil.DebugPrintAt(screen, fmt.Sprintf("%-14s   Kills: %-3d   Damage: %d", r.name, r.kills, r.damage), 430, ry)
 	}
 

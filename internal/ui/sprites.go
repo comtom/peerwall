@@ -89,18 +89,18 @@ func drawRangeIndicator(dst *ebiten.Image, cx, cy, rad float32, col color.RGBA, 
 		return
 	}
 	// Ultra-subtle ~6% opacity fill (properly premultiplied!)
-	vector.DrawFilledCircle(dst, cx, cy, rad, withAlpha(col, 15), true)
+	drawAACircle(dst, cx, cy, rad, withAlpha(col, 15))
 	// Faint inner concentric reference ring
-	vector.StrokeCircle(dst, cx, cy, rad*0.62, 1.0, withAlpha(col, 28), true)
+	drawAACircleStroke(dst, cx, cy, rad*0.62, 1.0, withAlpha(col, 28))
 	// Crisp rotating dashed perimeter ring
 	drawSegmentedRing(dst, cx, cy, rad, 36, float64(animTick)*0.008, withAlpha(col, 130), 1.4)
 	// Subtle thin outer halo
-	vector.StrokeCircle(dst, cx, cy, rad, 1.0, withAlpha(col, 38), true)
+	drawAACircleStroke(dst, cx, cy, rad, 1.0, withAlpha(col, 38))
 	// 4 precision cardinal reticle ticks
 	for i := 0; i < 4; i++ {
 		ang := float64(i) * math.Pi / 2
 		ca, sa := float32(math.Cos(ang)), float32(math.Sin(ang))
-		vector.StrokeLine(dst, cx+ca*(rad-5), cy+sa*(rad-5), cx+ca*(rad+3), cy+sa*(rad+3), 1.6, withAlpha(col, 175), true)
+		drawAALine(dst, cx+ca*(rad-5), cy+sa*(rad-5), cx+ca*(rad+3), cy+sa*(rad+3), 1.6, withAlpha(col, 175))
 	}
 }
 
@@ -119,11 +119,11 @@ func drawRockTile(dst *ebiten.Image, px, py float32) {
 	vector.StrokeLine(dst, px+3, py+TileSize-3, px+TileSize-3, py+TileSize-3, 1.4, rgba(16, 20, 34, 240), false)
 	vector.StrokeLine(dst, px+TileSize-3, py+3, px+TileSize-3, py+TileSize-3, 1.4, rgba(16, 20, 34, 240), false)
 	// Facet ridges
-	vector.StrokeLine(dst, px+4, py+4, cx-3, cy-4, 1.2, rgba(124, 154, 212, 200), true)
-	vector.StrokeLine(dst, px+TileSize-4, py+4, cx+4, cy-3, 1.1, rgba(92, 116, 170, 180), true)
-	vector.StrokeLine(dst, cx-3, cy-4, cx+4, cy+5, 1.2, rgba(132, 162, 222, 190), true)
-	vector.StrokeLine(dst, px+4, py+TileSize-4, cx-3, cy+5, 1.0, rgba(50, 64, 98, 180), true)
-	vector.DrawFilledCircle(dst, cx-3, cy-4, 1.8, rgba(186, 222, 255, 200), true)
+	drawAALine(dst, px+4, py+4, cx-3, cy-4, 1.2, rgba(124, 154, 212, 200))
+	drawAALine(dst, px+TileSize-4, py+4, cx+4, cy-3, 1.1, rgba(92, 116, 170, 180))
+	drawAALine(dst, cx-3, cy-4, cx+4, cy+5, 1.2, rgba(132, 162, 222, 190))
+	drawAALine(dst, px+4, py+TileSize-4, cx-3, cy+5, 1.0, rgba(50, 64, 98, 180))
+	drawAACircle(dst, cx-3, cy-4, 1.8, rgba(186, 222, 255, 200))
 }
 
 func drawSpawnPortal(dst *ebiten.Image, px, py float32, animTick int) {
@@ -138,14 +138,14 @@ func drawSpawnPortal(dst *ebiten.Image, px, py float32, animTick int) {
 
 	drawRegularPoly(dst, cx, cy, 15+pulse*2.2, 6, t*0.038, withAlpha(ColSpawn, 215), 1.8)
 	drawRegularPoly(dst, cx, cy, 10-pulse*1.4, 4, -t*0.068, rgba(190, 250, 255, 220), 1.4)
-	vector.DrawFilledCircle(dst, cx, cy, 3.8+pulse*1.4, rgba(230, 255, 255, 240), true)
+	drawAACircle(dst, cx, cy, 3.8+pulse*1.4, rgba(230, 255, 255, 240))
 
 	for i := 0; i < 2; i++ {
 		off := float32(math.Mod(t*0.38+float64(i)*10, 18)) - 9
 		alpha := uint8(200 * (1.0 - math.Abs(float64(off))/10.0))
 		col := withAlpha(ColSpawn, alpha)
-		vector.StrokeLine(dst, cx+off-3, cy-5, cx+off+2, cy, 1.6, col, true)
-		vector.StrokeLine(dst, cx+off+2, cy, cx+off-3, cy+5, 1.6, col, true)
+		drawAALine(dst, cx+off-3, cy-5, cx+off+2, cy, 1.6, col)
+		drawAALine(dst, cx+off+2, cy, cx+off-3, cy+5, 1.6, col)
 	}
 }
 
@@ -161,10 +161,10 @@ func drawFortressCore(dst *ebiten.Image, px, py float32, animTick int, hp, maxHP
 		vector.DrawFilledRect(dst, px+2, py+2, TileSize-4, TileSize-4, rgba(32, 8, 14, 235), false)
 		vector.StrokeRect(dst, px+2, py+2, TileSize-4, TileSize-4, 1.8, withAlpha(ColBlocked, 210), false)
 		// Shattered red X + jagged crack lines
-		vector.StrokeLine(dst, px+7, py+7, px+TileSize-7, py+TileSize-7, 2.8, ColBlocked, true)
-		vector.StrokeLine(dst, px+TileSize-7, py+7, px+7, py+TileSize-7, 2.8, ColBlocked, true)
+		drawAALine(dst, px+7, py+7, px+TileSize-7, py+TileSize-7, 2.8, ColBlocked)
+		drawAALine(dst, px+TileSize-7, py+7, px+7, py+TileSize-7, 2.8, ColBlocked)
 		drawRegularPoly(dst, cx, cy, 13, 6, 0.25, withAlpha(ColBlocked, 140), 1.4)
-		vector.DrawFilledCircle(dst, cx, cy, 3.5+flicker*2, rgba(255, 160, 120, 220), true)
+		drawAACircle(dst, cx, cy, 3.5+flicker*2, rgba(255, 160, 120, 220))
 		return
 	}
 
@@ -192,7 +192,7 @@ func drawFortressCore(dst *ebiten.Image, px, py float32, animTick int, hp, maxHP
 	drawRegularPoly(dst, cx, cy, 15.5+pulse*1.8, 6, t*0.025, coreCol, 2.0)
 	drawRegularPoly(dst, cx, cy, 10.5, 3, -t*0.05, rgba(255, 205, 232, 225), 1.6)
 	drawRegularPoly(dst, cx, cy, 10.5, 3, -t*0.05+math.Pi, rgba(255, 205, 232, 225), 1.6)
-	vector.DrawFilledCircle(dst, cx, cy, 4.2+pulse*1.2, rgba(255, 255, 255, 240), true)
+	drawAACircle(dst, cx, cy, 4.2+pulse*1.2, rgba(255, 255, 255, 240))
 
 	// Segmented HP arc around nexus
 	segs := 16
@@ -205,10 +205,10 @@ func drawFortressCore(dst *ebiten.Image, px, py float32, animTick int, hp, maxHP
 		if i < litSegs {
 			col = coreCol
 		}
-		vector.StrokeLine(dst,
+		drawAALine(dst,
 			cx+float32(math.Cos(a1))*r, cy+float32(math.Sin(a1))*r,
 			cx+float32(math.Cos(a2))*r, cy+float32(math.Sin(a2))*r,
-			2.1, col, true)
+			2.1, col)
 	}
 }
 
@@ -216,20 +216,23 @@ func drawFlowingPath(dst *ebiten.Image, path []sim.Coord, col color.RGBA, animTi
 	if len(path) < 2 {
 		return
 	}
-	// Delicate layered neon road spine (now properly premultiplied — super clean!)
+	// Pass 1: all layered neon road spine strokes + chevron strokes in one BlendSourceOver batch.
+	cWide := withAlpha(col, 22)
+	cMid := withAlpha(col, 48)
+	cCore := withAlpha(col, 165)
 	for i := 0; i < len(path)-1; i++ {
 		x1 := float32(GridX+path[i].X*TileSize+TileSize/2) + sx
 		y1 := float32(GridY+path[i].Y*TileSize+TileSize/2) + sy
 		x2 := float32(GridX+path[i+1].X*TileSize+TileSize/2) + sx
 		y2 := float32(GridY+path[i+1].Y*TileSize+TileSize/2) + sy
-		vector.StrokeLine(dst, x1, y1, x2, y2, 10, withAlpha(col, 22), true)
-		vector.StrokeLine(dst, x1, y1, x2, y2, 4, withAlpha(col, 48), true)
-		vector.StrokeLine(dst, x1, y1, x2, y2, 1.4, withAlpha(col, 165), true)
+		drawAALine(dst, x1, y1, x2, y2, 10, cWide)
+		drawAALine(dst, x1, y1, x2, y2, 4, cMid)
+		drawAALine(dst, x1, y1, x2, y2, 1.4, cCore)
 	}
 
-	// Marching neon chevrons every 2.5 tiles along the path
 	stepCount := len(path) - 1
 	phase := math.Mod(float64(animTick)*0.052, 2.5)
+	chevCol := rgba(235, 255, 255, 215)
 	for f := phase; f < float64(stepCount); f += 2.5 {
 		idx := int(f)
 		if idx >= stepCount {
@@ -245,15 +248,28 @@ func drawFlowingPath(dst *ebiten.Image, path []sim.Coord, col color.RGBA, animTi
 		cy := lerpF(y1, y2, frac)
 		ang := math.Atan2(float64(y2-y1), float64(x2-x1))
 
-		drawGlowOrb(dst, cx, cy, 8, col, 0.35)
 		tipX := cx + float32(math.Cos(ang))*4.5
 		tipY := cy + float32(math.Sin(ang))*4.5
 		w1X := cx + float32(math.Cos(ang+2.4))*5.0
 		w1Y := cy + float32(math.Sin(ang+2.4))*5.0
 		w2X := cx + float32(math.Cos(ang-2.4))*5.0
 		w2Y := cy + float32(math.Sin(ang-2.4))*5.0
-		vector.StrokeLine(dst, w1X, w1Y, tipX, tipY, 1.8, rgba(235, 255, 255, 215), true)
-		vector.StrokeLine(dst, w2X, w2Y, tipX, tipY, 1.8, rgba(235, 255, 255, 215), true)
+		drawAALine(dst, w1X, w1Y, tipX, tipY, 1.8, chevCol)
+		drawAALine(dst, w2X, w2Y, tipX, tipY, 1.8, chevCol)
+	}
+
+	// Pass 2: all chevron additive glows together in one BlendLighter batch.
+	for f := phase; f < float64(stepCount); f += 2.5 {
+		idx := int(f)
+		if idx >= stepCount {
+			break
+		}
+		frac := float32(f - float64(idx))
+		x1 := float32(GridX+path[idx].X*TileSize+TileSize/2) + sx
+		y1 := float32(GridY+path[idx].Y*TileSize+TileSize/2) + sy
+		x2 := float32(GridX+path[idx+1].X*TileSize+TileSize/2) + sx
+		y2 := float32(GridY+path[idx+1].Y*TileSize+TileSize/2) + sy
+		drawGlowOrb(dst, lerpF(x1, x2, frac), lerpF(y1, y2, frac), 8, col, 0.35)
 	}
 }
 
@@ -271,28 +287,41 @@ func drawTowerIcon(dst *ebiten.Image, kind sim.TowerKind, cx, cy, scale float32,
 		drawRegularPoly(dst, cx, cy, 5*scale, 4, 0, c, 1.5)
 	case sim.TowerPulse:
 		r := 13 * scale
-		vector.DrawFilledCircle(dst, cx, cy, r, fill, true)
+		drawAACircle(dst, cx, cy, r, fill)
 		drawRegularPoly(dst, cx, cy, r, 8, math.Pi/8, c, 1.6)
-		vector.StrokeLine(dst, cx, cy-3*scale, cx+13*scale, cy-3*scale, 2.2, c, true)
-		vector.StrokeLine(dst, cx, cy+3*scale, cx+13*scale, cy+3*scale, 2.2, c, true)
-		vector.DrawFilledCircle(dst, cx, cy, 4.5*scale, c, true)
+		drawAALine(dst, cx, cy-3*scale, cx+13*scale, cy-3*scale, 2.2, c)
+		drawAALine(dst, cx, cy+3*scale, cx+13*scale, cy+3*scale, 2.2, c)
+		drawAACircle(dst, cx, cy, 4.5*scale, c)
 	case sim.TowerFrost:
 		rot := float64(animTick) * 0.03
 		drawRegularPoly(dst, cx, cy, 13*scale, 6, rot*0.5, c, 1.7)
 		drawRegularPoly(dst, cx, cy, 7.5*scale, 6, -rot, withAlpha(ColFrostAura, alpha), 1.4)
-		vector.DrawFilledCircle(dst, cx, cy, 3*scale, withAlpha(rgba(230, 255, 255, 255), alpha), true)
+		drawAACircle(dst, cx, cy, 3*scale, withAlpha(rgba(230, 255, 255, 255), alpha))
 	case sim.TowerMortar:
 		r := 13.5 * scale
-		vector.DrawFilledCircle(dst, cx, cy, r, fill, true)
+		drawAACircle(dst, cx, cy, r, fill)
 		drawRegularPoly(dst, cx, cy, r, 8, math.Pi/8, c, 1.7)
-		vector.StrokeLine(dst, cx-2*scale, cy, cx+12*scale, cy-5*scale, 4.2*scale, c, true)
-		vector.DrawFilledCircle(dst, cx, cy, 5*scale, withAlpha(ColWarn, alpha), true)
+		drawAALine(dst, cx-2*scale, cy, cx+12*scale, cy-5*scale, 4.2*scale, c)
+		drawAACircle(dst, cx, cy, 5*scale, withAlpha(ColWarn, alpha))
 	case sim.TowerSniper:
 		drawRegularPoly(dst, cx, cy, 13*scale, 4, 0, c, 1.7)
-		vector.StrokeLine(dst, cx-3*scale, cy-2.2*scale, cx+16*scale, cy-2.2*scale, 1.8, c, true)
-		vector.StrokeLine(dst, cx-3*scale, cy+2.2*scale, cx+16*scale, cy+2.2*scale, 1.8, c, true)
-		vector.DrawFilledCircle(dst, cx, cy, 3.5*scale, withAlpha(rgba(255, 255, 255, 255), alpha), true)
+		drawAALine(dst, cx-3*scale, cy-2.2*scale, cx+16*scale, cy-2.2*scale, 1.8, c)
+		drawAALine(dst, cx-3*scale, cy+2.2*scale, cx+16*scale, cy+2.2*scale, 1.8, c)
+		drawAACircle(dst, cx, cy, 3.5*scale, withAlpha(rgba(255, 255, 255, 255), alpha))
 	}
+}
+
+func (g *Game) drawTowerUnderGlow(dst *ebiten.Image, t *sim.Tower, sx, sy float32) {
+	coord := sim.Coord{X: t.X, Y: t.Y}
+	scale := g.fx.BuildScale(coord)
+	cx := float32(GridX+t.X*TileSize+TileSize/2) + sx
+	cy := float32(GridY+t.Y*TileSize+TileSize/2) + sy
+	recoil := float32(0)
+	if g.replaying && g.replayRunner != nil && t.FiredTick > 0 && g.replayRunner.Tick-t.FiredTick < 7 {
+		recoil = 1.0 - float32(g.replayRunner.Tick-t.FiredTick)/7.0
+	}
+	glowInt := float32(0.18 + float32(t.Level-1)*0.07 + recoil*0.32)
+	drawGlowOrb(dst, cx, cy, TileSize*0.58*scale, PlayerColor(t.ColorIdx), glowInt)
 }
 
 func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tower, sx, sy float32) {
@@ -325,10 +354,6 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 		aimAngle = g.fx.SmoothTurretAngle(coord, idleAng, false)
 	}
 
-	// Subtle ambient glow under tower (higher level = richer aura)
-	glowInt := float32(0.18 + float32(t.Level-1)*0.07 + recoil*0.32)
-	drawGlowOrb(dst, cx, cy, TileSize*0.58*scale, c, glowInt)
-
 	// Recessed mechanical mounting socket (makes towers feel physically seated into the deck!)
 	if t.Kind != sim.TowerWall {
 		pad := 18.0 * scale
@@ -343,14 +368,14 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 	switch t.Kind {
 	case sim.TowerWall:
 		// Auto-connecting cyber energy conduits to adjacent walls
-		neighbors := []sim.Coord{{X: 1, Y: 0}, {X: -1, Y: 0}, {X: 0, Y: 1}, {X: 0, Y: -1}}
+		neighbors := [4]sim.Coord{{X: 1, Y: 0}, {X: -1, Y: 0}, {X: 0, Y: 1}, {X: 0, Y: -1}}
 		for _, d := range neighbors {
 			nc := sim.Coord{X: t.X + d.X, Y: t.Y + d.Y}
 			if nt, ok := board.Towers[nc]; ok && nt.Kind == sim.TowerWall {
 				nx := cx + float32(d.X)*TileSize*0.5
 				ny := cy + float32(d.Y)*TileSize*0.5
 				vector.StrokeLine(dst, cx, cy, nx, ny, 12, rgba(16, 22, 38, 240), false)
-				vector.StrokeLine(dst, cx, cy, nx, ny, 3.0, withAlpha(c, 185), true)
+				drawAALine(dst, cx, cy, nx, ny, 3.0, withAlpha(c, 185))
 			}
 		}
 		half := (TileSize/2 - 5) * scale
@@ -362,41 +387,41 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 		vector.StrokeRect(dst, cx-half, cy-half, half*2, half*2, 1.8, c, false)
 		vector.StrokeLine(dst, cx-half+1, cy-half+1, cx+half-1, cy-half+1, 1.4, withAlpha(rgba(255, 255, 255, 255), 110), false)
 		bOff := half - 3.5
-		for _, bx := range []float32{-bOff, bOff} {
-			for _, by := range []float32{-bOff, bOff} {
-				vector.DrawFilledCircle(dst, cx+bx, cy+by, 1.6, rgba(220, 245, 255, 210), true)
-			}
-		}
+		rivetCol := rgba(220, 245, 255, 210)
+		drawAACircle(dst, cx-bOff, cy-bOff, 1.6, rivetCol)
+		drawAACircle(dst, cx-bOff, cy+bOff, 1.6, rivetCol)
+		drawAACircle(dst, cx+bOff, cy-bOff, 1.6, rivetCol)
+		drawAACircle(dst, cx+bOff, cy+bOff, 1.6, rivetCol)
 		drawRegularPoly(dst, cx, cy, 5.2*scale, 4, 0, c, 1.6)
 
 	case sim.TowerPulse:
 		rBase := 14.5 * scale
-		vector.DrawFilledCircle(dst, cx+1.5, cy+2.5, rBase, rgba(2, 4, 10, 165), true)
-		vector.DrawFilledCircle(dst, cx, cy, rBase, darkFill, true)
+		drawAACircle(dst, cx+1.5, cy+2.5, rBase, rgba(2, 4, 10, 165))
+		drawAACircle(dst, cx, cy, rBase, darkFill)
 		drawRegularPoly(dst, cx, cy, rBase, 8, math.Pi/8, withAlpha(c, 215), 1.7)
 		if t.Level >= 2 {
 			drawRegularPoly(dst, cx, cy, rBase+2.2, 4, aimAngle+math.Pi/4, withAlpha(c, 160), 1.3)
 		}
-		cosA := float32(math.Cos(aimAngle))
-		sinA := float32(math.Sin(aimAngle))
+		sinA64, cosA64 := math.Sincos(aimAngle)
+		cosA, sinA := float32(cosA64), float32(sinA64)
 		perpX, perpY := -sinA, cosA
 		kick := recoil * 4.2
 		barrelLen := (15.5 - kick) * scale
 		spread := float32(3.5)
 		if t.Level >= 3 {
-			vector.StrokeLine(dst, cx-cosA*kick, cy-sinA*kick, cx+cosA*(barrelLen+2.5), cy+sinA*(barrelLen+2.5), 2.8, rgba(255, 255, 255, 240), true)
+			drawAALine(dst, cx-cosA*kick, cy-sinA*kick, cx+cosA*(barrelLen+2.5), cy+sinA*(barrelLen+2.5), 2.8, rgba(255, 255, 255, 240))
 		}
-		for _, side := range []float32{-spread, spread} {
+		for _, side := range [2]float32{-spread, spread} {
 			bx1 := cx + perpX*side - cosA*kick
 			by1 := cy + perpY*side - sinA*kick
 			bx2 := bx1 + cosA*barrelLen
 			by2 := by1 + sinA*barrelLen
-			vector.StrokeLine(dst, bx1, by1, bx2, by2, 3.0, c, true)
-			vector.StrokeLine(dst, bx1, by1, bx2, by2, 1.1, rgba(240, 255, 255, 235), true)
+			drawAALine(dst, bx1, by1, bx2, by2, 3.0, c)
+			drawAALine(dst, bx1, by1, bx2, by2, 1.1, rgba(240, 255, 255, 235))
 		}
-		vector.DrawFilledCircle(dst, cx, cy, 7.2*scale, midFill, true)
-		vector.StrokeCircle(dst, cx, cy, 7.2*scale, 1.7, c, true)
-		vector.DrawFilledCircle(dst, cx, cy, 3.0*scale, rgba(255, 255, 255, 245), true)
+		drawAACircle(dst, cx, cy, 7.2*scale, midFill)
+		drawAACircleStroke(dst, cx, cy, 7.2*scale, 1.7, c)
+		drawAACircle(dst, cx, cy, 3.0*scale, rgba(255, 255, 255, 245))
 		if recoil > 0.55 {
 			drawGlowOrb(dst, cx+cosA*16, cy+sinA*16, 11*recoil, c, 0.78)
 		}
@@ -404,23 +429,24 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 	case sim.TowerFrost:
 		rot := float64(g.animTick) * 0.032
 		rBase := 14.5 * scale
-		vector.DrawFilledCircle(dst, cx, cy, rBase, darkFill, true)
+		drawAACircle(dst, cx, cy, rBase, darkFill)
 		drawRegularPoly(dst, cx, cy, rBase, 6, rot*0.5, c, 1.9)
 		drawRegularPoly(dst, cx, cy, (9.8+recoil*2.8)*scale, 6, -rot, ColFrostAura, 1.7)
 		shards := 2 + t.Level
 		for i := 0; i < shards; i++ {
 			a := rot*1.6 + float64(i)*2*math.Pi/float64(shards)
-			ox := cx + float32(math.Cos(a))*14.2*scale
-			oy := cy + float32(math.Sin(a))*14.2*scale
+			sa, ca := math.Sincos(a)
+			ox := cx + float32(ca)*14.2*scale
+			oy := cy + float32(sa)*14.2*scale
 			drawRegularPoly(dst, ox, oy, 2.6, 4, a, rgba(215, 252, 255, 235), 1.3)
 		}
 		drawGlowOrb(dst, cx, cy, (9+recoil*13)*scale, ColFrostAura, 0.42+recoil*0.35)
-		vector.DrawFilledCircle(dst, cx, cy, 3.8*scale, rgba(235, 255, 255, 250), true)
+		drawAACircle(dst, cx, cy, 3.8*scale, rgba(235, 255, 255, 250))
 
 	case sim.TowerMortar:
 		rBase := 15.5 * scale
-		vector.DrawFilledCircle(dst, cx+1.5, cy+2.5, rBase, rgba(2, 4, 10, 175), true)
-		vector.DrawFilledCircle(dst, cx, cy, rBase, darkFill, true)
+		drawAACircle(dst, cx+1.5, cy+2.5, rBase, rgba(2, 4, 10, 175))
+		drawAACircle(dst, cx, cy, rBase, darkFill)
 		drawRegularPoly(dst, cx, cy, rBase, 8, math.Pi/8, c, 2.0)
 
 		spec := sim.TowerSpecs[sim.TowerMortar]
@@ -428,31 +454,31 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 		if spec.Cooldown > 0 && t.Cooldown > 0 {
 			charge = 1.0 - float32(t.Cooldown)/float32(spec.Cooldown)
 		}
-		cosA := float32(math.Cos(aimAngle))
-		sinA := float32(math.Sin(aimAngle))
+		sinA64, cosA64 := math.Sincos(aimAngle)
+		cosA, sinA := float32(cosA64), float32(sinA64)
 		kick := recoil * 5.0
 
 		bx1 := cx - cosA*(3+kick)
 		by1 := cy - sinA*(3+kick)
 		bx2 := cx + cosA*(14-kick)*scale
 		by2 := cy + sinA*(14-kick)*scale
-		vector.StrokeLine(dst, bx1, by1, bx2, by2, 8.2*scale, rgba(24, 28, 42, 255), true)
-		vector.StrokeLine(dst, bx1, by1, bx2, by2, 4.8*scale, c, true)
-		vector.StrokeLine(dst, bx1, by1, bx2, by2, 2.0*scale, ColWarn, true)
+		drawAALine(dst, bx1, by1, bx2, by2, 8.2*scale, rgba(24, 28, 42, 255))
+		drawAALine(dst, bx1, by1, bx2, by2, 4.8*scale, c)
+		drawAALine(dst, bx1, by1, bx2, by2, 2.0*scale, ColWarn)
 
-		vector.DrawFilledCircle(dst, cx, cy, 7.2*scale, midFill, true)
-		vector.StrokeCircle(dst, cx, cy, 7.2*scale, 1.7, ColWarn, true)
+		drawAACircle(dst, cx, cy, 7.2*scale, midFill)
+		drawAACircleStroke(dst, cx, cy, 7.2*scale, 1.7, ColWarn)
 		drawGlowOrb(dst, cx, cy, (6+charge*6)*scale, ColWarn, 0.28+charge*0.4)
-		vector.DrawFilledCircle(dst, cx, cy, (2.2+charge*2.1)*scale, rgba(255, 242, 200, 250), true)
+		drawAACircle(dst, cx, cy, (2.2+charge*2.1)*scale, rgba(255, 242, 200, 250))
 
 	case sim.TowerSniper:
 		rBase := 14.5 * scale
-		vector.DrawFilledCircle(dst, cx+1.5, cy+2.5, rBase*0.85, rgba(2, 4, 10, 165), true)
+		drawAACircle(dst, cx+1.5, cy+2.5, rBase*0.85, rgba(2, 4, 10, 165))
 		drawRegularPoly(dst, cx, cy, rBase, 4, 0, c, 1.9)
 		drawRegularPoly(dst, cx, cy, rBase*0.64, 4, math.Pi/4, withAlpha(c, 155), 1.3)
 
-		cosA := float32(math.Cos(aimAngle))
-		sinA := float32(math.Sin(aimAngle))
+		sinA64, cosA64 := math.Sincos(aimAngle)
+		cosA, sinA := float32(cosA64), float32(sinA64)
 		perpX, perpY := -sinA, cosA
 		kick := recoil * 5.5
 
@@ -460,20 +486,20 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 		if g.replaying && t.HasAim {
 			ax := fpToScreen(t.AimXFP, GridX) + sx
 			ay := fpToScreen(t.AimYFP, GridY) + sy
-			vector.StrokeLine(dst, cx+cosA*16, cy+sinA*16, ax, ay, 1.0, withAlpha(c, 52), true)
-			vector.StrokeCircle(dst, ax, ay, 7, 1.0, withAlpha(c, 75), true)
+			drawAALine(dst, cx+cosA*16, cy+sinA*16, ax, ay, 1.0, withAlpha(c, 52))
+			drawAACircleStroke(dst, ax, ay, 7, 1.0, withAlpha(c, 75))
 		}
 
 		railLen := (20.0 - kick) * scale
-		for _, side := range []float32{-2.7, 2.7} {
+		for _, side := range [2]float32{-2.7, 2.7} {
 			rx1 := cx + perpX*side - cosA*(4+kick)
 			ry1 := cy + perpY*side - sinA*(4+kick)
 			rx2 := cx + perpX*side + cosA*railLen
 			ry2 := cy + perpY*side + sinA*railLen
-			vector.StrokeLine(dst, rx1, ry1, rx2, ry2, 2.1, c, true)
+			drawAALine(dst, rx1, ry1, rx2, ry2, 2.1, c)
 		}
-		vector.StrokeLine(dst, cx-cosA*kick, cy-sinA*kick, cx+cosA*(railLen-2), cy+sinA*(railLen-2), 1.4, rgba(255, 255, 255, 235), true)
-		vector.DrawFilledCircle(dst, cx, cy, 4.2*scale, rgba(255, 255, 255, 240), true)
+		drawAALine(dst, cx-cosA*kick, cy-sinA*kick, cx+cosA*(railLen-2), cy+sinA*(railLen-2), 1.4, rgba(255, 255, 255, 235))
+		drawAACircle(dst, cx, cy, 4.2*scale, rgba(255, 255, 255, 240))
 		if recoil > 0.4 {
 			drawGlowOrb(dst, cx+cosA*18, cy+sinA*18, 15*recoil, rgba(255, 255, 255, 255), 0.85)
 		}
@@ -483,8 +509,8 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 	if t.Level > 1 {
 		for i := 0; i < t.Level; i++ {
 			dx := cx - float32(t.Level-1)*5.5 + float32(i)*11
-			vector.DrawFilledCircle(dst, dx, py+TileSize-4.5, 3.0, rgba(8, 12, 22, 240), true)
-			vector.DrawFilledCircle(dst, dx, py+TileSize-4.5, 2.1, ColGold, true)
+			drawAACircle(dst, dx, py+TileSize-4.5, 3.0, rgba(8, 12, 22, 240))
+			drawAACircle(dst, dx, py+TileSize-4.5, 2.1, ColGold)
 		}
 	}
 
@@ -506,8 +532,8 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 		}
 		// Subtle structural crack lines on heavily damaged units
 		if hpFrac < 0.65 {
-			vector.StrokeLine(dst, cx-7, cy-6, cx+1, cy+2, 1.3, rgba(255, 120, 70, 195), true)
-			vector.StrokeLine(dst, cx+1, cy+2, cx+6, cy-3, 1.2, rgba(255, 190, 120, 180), true)
+			drawAALine(dst, cx-7, cy-6, cx+1, cy+2, 1.3, rgba(255, 120, 70, 195))
+			drawAALine(dst, cx+1, cy+2, cx+6, cy-3, 1.2, rgba(255, 190, 120, 180))
 		}
 		bw := float32(TileSize - 10)
 		bx := px + 5
@@ -521,12 +547,30 @@ func (g *Game) drawDetailedTower(dst *ebiten.Image, board *sim.Board, t *sim.Tow
 		empCol := rgba(206, 118, 255, 230)
 		drawGlowOrb(dst, cx, cy, 18, empCol, 0.35)
 		jitter := float32((g.animTick*7+t.ID*13)%9) - 4
-		vector.StrokeLine(dst, cx-12, cy-8, cx+jitter*0.7, cy, 1.8, empCol, true)
-		vector.StrokeLine(dst, cx+jitter*0.7, cy, cx+12, cy+8, 1.8, rgba(245, 220, 255, 235), true)
-		vector.StrokeLine(dst, cx+10, cy-10, cx-jitter*0.6, cy+2, 1.5, empCol, true)
+		drawAALine(dst, cx-12, cy-8, cx+jitter*0.7, cy, 1.8, empCol)
+		drawAALine(dst, cx+jitter*0.7, cy, cx+12, cy+8, 1.8, rgba(245, 220, 255, 235))
+		drawAALine(dst, cx+10, cy-10, cx-jitter*0.6, cy+2, 1.5, empCol)
 		vector.DrawFilledRect(dst, cx-12, py+2, 24, 12, rgba(26, 10, 44, 215), false)
 		ebitenutil.DebugPrintAt(dst, "EMP", int(cx)-9, int(py)+2)
 	}
+}
+
+func (g *Game) drawEnemyUnderGlow(dst *ebiten.Image, wr *sim.WaveRunner, e *sim.Enemy, alpha, sx, sy float32) {
+	ix := lerpF(fpToScreen(e.PrevXFP, GridX), fpToScreen(e.XFP, GridX), alpha) + sx
+	iy := lerpF(fpToScreen(e.PrevYFP, GridY), fpToScreen(e.YFP, GridY), alpha) + sy
+	col := enemyPrimaryColor(e.Kind)
+	if e.LastHitTick > 0 && wr.Tick-e.LastHitTick <= 2 {
+		col = rgba(255, 255, 255, 255)
+	}
+	glowRad := float32(13)
+	if e.Kind == sim.EnemyBoss {
+		glowRad = 28
+	} else if e.Kind == sim.EnemyBrute {
+		glowRad = 18
+	} else if e.Kind == sim.EnemySwarm {
+		glowRad = 10
+	}
+	drawGlowOrb(dst, ix, iy, glowRad, col, 0.28)
 }
 
 func (g *Game) drawDetailedEnemy(dst *ebiten.Image, wr *sim.WaveRunner, e *sim.Enemy, alpha float32, sx, sy float32) {
@@ -548,19 +592,14 @@ func (g *Game) drawDetailedEnemy(dst *ebiten.Image, wr *sim.WaveRunner, e *sim.E
 
 	// Grounded 2.5D shadow beneath enemy
 	shadR := float32(8.5)
-	glowRad := float32(13)
 	if e.Kind == sim.EnemyBoss {
 		shadR = 17
-		glowRad = 28
 	} else if e.Kind == sim.EnemyBrute {
 		shadR = 12
-		glowRad = 18
 	} else if e.Kind == sim.EnemySwarm {
 		shadR = 6
-		glowRad = 10
 	}
-	vector.DrawFilledCircle(dst, ix+2, iy+4, shadR, rgba(0, 0, 0, 115), true)
-	drawGlowOrb(dst, ix, iy, glowRad, col, 0.28)
+	drawAACircle(dst, ix+2, iy+4, shadR, rgba(0, 0, 0, 115))
 
 	switch e.Kind {
 	case sim.EnemySwarm:
@@ -568,9 +607,9 @@ func (g *Game) drawDetailedEnemy(dst *ebiten.Image, wr *sim.WaveRunner, e *sim.E
 		drawRegularPoly(dst, ix, iy, 7.0, 4, ang, col, 1.9)
 		w1 := ang + math.Pi*0.72 + flap
 		w2 := ang - math.Pi*0.72 - flap
-		vector.StrokeLine(dst, ix, iy, ix+float32(math.Cos(w1))*9.5, iy+float32(math.Sin(w1))*9.5, 1.4, withAlpha(col, 195), true)
-		vector.StrokeLine(dst, ix, iy, ix+float32(math.Cos(w2))*9.5, iy+float32(math.Sin(w2))*9.5, 1.4, withAlpha(col, 195), true)
-		vector.DrawFilledCircle(dst, ix, iy, 2.3, rgba(255, 255, 240, 240), true)
+		drawAALine(dst, ix, iy, ix+float32(math.Cos(w1))*9.5, iy+float32(math.Sin(w1))*9.5, 1.4, withAlpha(col, 195))
+		drawAALine(dst, ix, iy, ix+float32(math.Cos(w2))*9.5, iy+float32(math.Sin(w2))*9.5, 1.4, withAlpha(col, 195))
+		drawAACircle(dst, ix, iy, 2.3, rgba(255, 255, 240, 240))
 
 	case sim.EnemyRunner:
 		tipX := ix + float32(math.Cos(ang))*10.5
@@ -581,48 +620,48 @@ func (g *Game) drawDetailedEnemy(dst *ebiten.Image, wr *sim.WaveRunner, e *sim.E
 		rY := iy + float32(math.Sin(ang-2.35))*9.5
 		tailX := ix - float32(math.Cos(ang))*4.5
 		tailY := iy - float32(math.Sin(ang))*4.5
-		vector.StrokeLine(dst, lX, lY, tipX, tipY, 2.2, col, true)
-		vector.StrokeLine(dst, rX, rY, tipX, tipY, 2.2, col, true)
-		vector.StrokeLine(dst, lX, lY, tailX, tailY, 1.5, withAlpha(col, 185), true)
-		vector.StrokeLine(dst, rX, rY, tailX, tailY, 1.5, withAlpha(col, 185), true)
+		drawAALine(dst, lX, lY, tipX, tipY, 2.2, col)
+		drawAALine(dst, rX, rY, tipX, tipY, 2.2, col)
+		drawAALine(dst, lX, lY, tailX, tailY, 1.5, withAlpha(col, 185))
+		drawAALine(dst, rX, rY, tailX, tailY, 1.5, withAlpha(col, 185))
 		drawGlowOrb(dst, tailX, tailY, 6.5, rgba(255, 160, 80, 255), 0.45)
-		vector.DrawFilledCircle(dst, ix, iy, 2.8, rgba(255, 235, 240, 240), true)
+		drawAACircle(dst, ix, iy, 2.8, rgba(255, 235, 240, 240))
 
 	case sim.EnemyBrute:
-		vector.DrawFilledCircle(dst, ix, iy, 12.0, rgba(36, 16, 10, 235), true)
+		drawAACircle(dst, ix, iy, 12.0, rgba(36, 16, 10, 235))
 		drawRegularPoly(dst, ix, iy, 13.0, 6, ang, col, 2.6)
 		drawRegularPoly(dst, ix, iy, 7.2, 6, -ang+math.Pi/6, rgba(255, 212, 124, 230), 1.6)
 		for s := -2; s <= 1; s++ {
 			a1 := ang + float64(s)*0.28
 			a2 := a1 + 0.24
 			r := float32(16.0)
-			vector.StrokeLine(dst,
+			drawAALine(dst,
 				ix+float32(math.Cos(a1))*r, iy+float32(math.Sin(a1))*r,
 				ix+float32(math.Cos(a2))*r, iy+float32(math.Sin(a2))*r,
-				2.0, rgba(255, 222, 155, 215), true)
+				2.0, rgba(255, 222, 155, 215))
 		}
 
 	case sim.EnemyDisruptor:
 		// Electric-violet EMP Disruptor: rotating tri-core + crackling outer emitter ring
 		rot := float64(g.animTick) * 0.08
-		vector.DrawFilledCircle(dst, ix, iy, 10.5, rgba(28, 12, 46, 235), true)
+		drawAACircle(dst, ix, iy, 10.5, rgba(28, 12, 46, 235))
 		drawRegularPoly(dst, ix, iy, 11.5, 3, rot, col, 2.2)
 		drawRegularPoly(dst, ix, iy, 11.5, 3, rot+math.Pi, rgba(235, 190, 255, 215), 1.6)
-		vector.DrawFilledCircle(dst, ix, iy, 3.5, rgba(255, 240, 255, 245), true)
+		drawAACircle(dst, ix, iy, 3.5, rgba(255, 240, 255, 245))
 		for i := 0; i < 3; i++ {
 			ea := -rot*1.5 + float64(i)*2*math.Pi/3
 			ex := ix + float32(math.Cos(ea))*14.5
 			ey := iy + float32(math.Sin(ea))*14.5
-			vector.DrawFilledCircle(dst, ex, ey, 2.2, col, true)
+			drawAACircle(dst, ex, ey, 2.2, col)
 		}
 
 	case sim.EnemyBoss:
 		rot := float64(g.animTick) * 0.045
-		vector.DrawFilledCircle(dst, ix, iy, 16.5, rgba(44, 10, 32, 240), true)
+		drawAACircle(dst, ix, iy, 16.5, rgba(44, 10, 32, 240))
 		drawRegularPoly(dst, ix, iy, 18.5, 8, rot, col, 3.0)
 		drawRegularPoly(dst, ix, iy, 13.5, 4, -rot*1.4, ColGold, 2.0)
 		drawRegularPoly(dst, ix, iy, 13.5, 4, -rot*1.4+math.Pi/4, ColGold, 2.0)
-		vector.DrawFilledCircle(dst, ix, iy, 5.2, rgba(255, 255, 255, 250), true)
+		drawAACircle(dst, ix, iy, 5.2, rgba(255, 255, 255, 250))
 		for i := 0; i < 3; i++ {
 			da := rot*2.2 + float64(i)*2*math.Pi/3
 			ox := ix + float32(math.Cos(da))*23.5
@@ -683,13 +722,15 @@ func drawFlankPath(dst *ebiten.Image, mainPath, flankPath []sim.Coord, animTick 
 	if len(flankPath) < 2 {
 		return
 	}
-	mainSet := make(map[sim.Coord]bool, len(mainPath))
+	var mainGrid [sim.GridH][sim.GridW]bool
 	for _, c := range mainPath {
-		mainSet[c] = true
+		if sim.InBounds(c.X, c.Y) {
+			mainGrid[c.Y][c.X] = true
+		}
 	}
 	diffTiles := 0
 	for _, c := range flankPath {
-		if !mainSet[c] {
+		if !sim.InBounds(c.X, c.Y) || !mainGrid[c.Y][c.X] {
 			diffTiles++
 		}
 	}
@@ -698,6 +739,8 @@ func drawFlankPath(dst *ebiten.Image, mainPath, flankPath []sim.Coord, animTick 
 	}
 
 	col := rgba(255, 152, 72, 255)
+	cGlow := withAlpha(col, 24)
+	cLine := withAlpha(col, 145)
 	for i := 0; i < len(flankPath)-1; i++ {
 		if i%2 == 1 {
 			continue
@@ -706,8 +749,8 @@ func drawFlankPath(dst *ebiten.Image, mainPath, flankPath []sim.Coord, animTick 
 		y1 := float32(GridY+flankPath[i].Y*TileSize+TileSize/2) + sy
 		x2 := float32(GridX+flankPath[i+1].X*TileSize+TileSize/2) + sx
 		y2 := float32(GridY+flankPath[i+1].Y*TileSize+TileSize/2) + sy
-		vector.StrokeLine(dst, x1, y1, x2, y2, 4.5, withAlpha(col, 24), true)
-		vector.StrokeLine(dst, x1, y1, x2, y2, 1.6, withAlpha(col, 145), true)
+		drawAALine(dst, x1, y1, x2, y2, 4.5, cGlow)
+		drawAALine(dst, x1, y1, x2, y2, 1.6, cLine)
 	}
 	stepCount := len(flankPath) - 1
 	f := math.Mod(float64(animTick)*0.075, float64(stepCount))
@@ -720,7 +763,7 @@ func drawFlankPath(dst *ebiten.Image, mainPath, flankPath []sim.Coord, animTick 
 	cx := lerpF(x1, x2, frac)
 	cy := lerpF(y1, y2, frac)
 	drawGlowOrb(dst, cx, cy, 8, col, 0.45)
-	vector.DrawFilledCircle(dst, cx, cy, 2.8, rgba(255, 225, 160, 235), true)
+	drawAACircle(dst, cx, cy, 2.8, rgba(255, 225, 160, 235))
 }
 
 func (g *Game) drawDetailedProjectile(dst *ebiten.Image, p *sim.Projectile, alpha float32, sx, sy float32) {
@@ -744,14 +787,14 @@ func (g *Game) drawDetailedProjectile(dst *ebiten.Image, p *sim.Projectile, alph
 		}
 		arcHeight := float32(4.0*prog*(1.0-prog)) * 34.0
 
-		vector.DrawFilledCircle(dst, px, py+2, 4.2, rgba(0, 0, 0, 120), true)
-		vector.StrokeCircle(dst, tx, ty, 5+(1-prog)*9, 1.0, withAlpha(ColWarn, 95), true)
+		drawAACircle(dst, px, py+2, 4.2, rgba(0, 0, 0, 120))
+		drawAACircleStroke(dst, tx, ty, 5+(1-prog)*9, 1.0, withAlpha(ColWarn, 95))
 
 		syShell := py - arcHeight
 		drawGlowOrb(dst, px, syShell, 14, ColWarn, 0.65)
-		vector.DrawFilledCircle(dst, px, syShell, 4.8, ColWarn, true)
-		vector.StrokeCircle(dst, px, syShell, 6.4, 1.4, c, true)
-		vector.DrawFilledCircle(dst, px, syShell, 2.2, rgba(255, 245, 210, 255), true)
+		drawAACircle(dst, px, syShell, 4.8, ColWarn)
+		drawAACircleStroke(dst, px, syShell, 6.4, 1.4, c)
+		drawAACircle(dst, px, syShell, 2.2, rgba(255, 245, 210, 255))
 		g.fx.SpawnProjectileTrail(p, px, syShell)
 		return
 	}
@@ -759,8 +802,8 @@ func (g *Game) drawDetailedProjectile(dst *ebiten.Image, p *sim.Projectile, alph
 	prevX := fpToScreen(p.PrevXFP, GridX) + sx
 	prevY := fpToScreen(p.PrevYFP, GridY) + sy
 	drawGlowOrb(dst, px, py, 9, c, 0.55)
-	vector.StrokeLine(dst, prevX, prevY, px, py, 3.2, withAlpha(c, 215), true)
-	vector.StrokeLine(dst, prevX, prevY, px, py, 1.4, rgba(255, 255, 255, 245), true)
-	vector.DrawFilledCircle(dst, px, py, 2.5, rgba(255, 255, 255, 255), true)
+	drawAALine(dst, prevX, prevY, px, py, 3.2, withAlpha(c, 215))
+	drawAALine(dst, prevX, prevY, px, py, 1.4, rgba(255, 255, 255, 245))
+	drawAACircle(dst, px, py, 2.5, rgba(255, 255, 255, 255))
 	g.fx.SpawnProjectileTrail(p, px, py)
 }

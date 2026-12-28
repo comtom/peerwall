@@ -40,10 +40,12 @@ func drawPeerwallLogo(dst *ebiten.Image, cx, cy, targetWidth float32) {
 		return
 	}
 	scale := float64(targetWidth) / w
-	op := &ebiten.DrawImageOptions{}
-	op.Filter = ebiten.FilterLinear
-	op.GeoM.Translate(-w/2, -h/2)
-	op.GeoM.Scale(scale, scale)
-	op.GeoM.Translate(float64(cx), float64(cy))
-	dst.DrawImage(logo, op)
+	sharedDrawOp.GeoM.Reset()
+	sharedDrawOp.ColorScale.Reset()
+	sharedDrawOp.Blend = ebiten.BlendSourceOver
+	sharedDrawOp.Filter = ebiten.FilterLinear
+	sharedDrawOp.GeoM.Translate(-w/2, -h/2)
+	sharedDrawOp.GeoM.Scale(scale, scale)
+	sharedDrawOp.GeoM.Translate(float64(cx), float64(cy))
+	dst.DrawImage(logo, &sharedDrawOp)
 }

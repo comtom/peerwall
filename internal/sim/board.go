@@ -385,16 +385,70 @@ func (b *Board) TracePath(start Coord) []Coord {
 }
 
 // PreviewBuildPath returns (canPlace, hypotheticalPath) if a structure were placed at (x, y).
+// Uses a stack-allocated BFS without cloning the board or recomputing smart-flow fields.
 func (b *Board) PreviewBuildPath(x, y int) (bool, []Coord) {
 	if !InBounds(x, y) || b.Cells[y][x] != CellEmpty {
 		return false, b.Preview
 	}
-	tmp := b.Clone()
-	tmp.Cells[y][x] = CellTower
-	if !tmp.RecomputeFlow() {
-		return false, nil
+
+	var dist [GridH][GridW]int
+	for ry := 0; ry < GridH; ry++ {
+		for rx := 0; rx < GridW; rx++ {
+			dist[ry][rx] = InfDist
+		}
 	}
-	return true, tmp.Preview
+
+	var queue [GridW * GridH]Coord
+	tail := 0
+	for _, c := range CoreCoords {
+		dist[c.Y][c.X] = 0
+		queue[tail] = c
+		tail++
+	}
+
+	for head := 0; head < tail; head++ {
+		cur := queue[head]
+		nextDist := dist[cur.Y][cur.X] + 1
+		for _, d := range cardinalDirs {
+			nx, ny := cur.X+d.X, cur.Y+d.Y
+			if (nx == x && ny == y) || !b.IsWalkable(nx, ny) {
+				continue
+			}
+			if dist[ny][nx] > nextDist {
+				dist[ny][nx] = nextDist
+				queue[tail] = Coord{X: nx, Y: ny}
+				tail++
+			}
+		}
+	}
+
+	for _, sc := range SpawnCoords {
+		if dist[sc.Y][sc.X] >= InfDist {
+			return false, nil
+		}
+	}
+
+	start := SpawnCoords[0]
+	path := make([]Coord, 0, dist[start.Y][start.X]+1)
+	cur := start
+	path = append(path, cur)
+	for step := 0; step < GridW*GridH && dist[cur.Y][cur.X] > 0; step++ {
+		best := cur
+		bestD := dist[cur.Y][cur.X]
+		for _, d := range cardinalDirs {
+			nx, ny := cur.X+d.X, cur.Y+d.Y
+			if InBounds(nx, ny) && dist[ny][nx] < bestD {
+				bestD = dist[ny][nx]
+				best = Coord{X: nx, Y: ny}
+			}
+		}
+		if best == cur {
+			break
+		}
+		cur = best
+		path = append(path, cur)
+	}
+	return true, path
 }
 
 // ApplyAction validates and applies one player action to the board deterministically.
@@ -519,6 +573,8 @@ type WorldSnapshot struct {
 	LastOutcome       *WaveOutcome   // Outcome of LastCompletedWave
 	AllOutcomes       []*WaveOutcome // Outcomes for waves 1..LastCompletedWave
 	ActivePings       map[string]MapPing
+	ActivePlayers     []PlayerInfo // Cached ActivePlayers(CurrentWave) for zero-alloc rendering
+	DamagedTowers     int          // Cached count of damaged towers on BuildBoard
 	LaunchStatus      WaveLaunchStatus
 }
 
@@ -564,6 +620,19 @@ func ReduceRoomState(room *RoomState) *WorldSnapshot {
 		}
 	}
 
+	finalizeSnap := func() {
+		snap.ActivePlayers = room.ActivePlayers(snap.CurrentWave)
+		damaged := 0
+		if snap.BuildBoard != nil {
+			for _, t := range snap.BuildBoard.Towers {
+				if t.HP < t.MaxHP {
+					damaged++
+				}
+			}
+		}
+		snap.DamagedTowers = damaged
+	}
+
 	const maxSafeWaves = 200
 	for wave := 1; wave <= maxSafeWaves; wave++ {
 		ensurePlayerGold(wave)
@@ -582,6 +651,7 @@ func ReduceRoomState(room *RoomState) *WorldSnapshot {
 					}
 				}
 			}
+			finalizeSnap()
 			return snap
 		}
 
@@ -627,6 +697,7 @@ func ReduceRoomState(room *RoomState) *WorldSnapshot {
 			snap.GameOver = true
 			snap.BuildBoard = board
 			snap.LaunchStatus = launch
+			finalizeSnap()
 			return snap
 		}
 
@@ -639,5 +710,6 @@ func ReduceRoomState(room *RoomState) *WorldSnapshot {
 	}
 
 	snap.BuildBoard = board
+	finalizeSnap()
 	return snap
 }

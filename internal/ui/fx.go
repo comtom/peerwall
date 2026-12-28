@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"image"
 	"image/color"
 	"math"
 	"math/rand"
@@ -13,12 +14,19 @@ import (
 	"freenet-td/internal/sim"
 )
 
-// Pre-baked procedural textures for silky-smooth 60fps additive neon bloom and cached floor.
+// Pre-baked procedural textures for silky-smooth 60fps additive neon bloom, GPU-batched AA primitives, and cached map.
 var (
-	glowOrbImg    *ebiten.Image
-	glowRingImg   *ebiten.Image
-	arenaFloorImg *ebiten.Image
-	fxInitOnce    bool
+	glowOrbImg      *ebiten.Image
+	glowRingImg     *ebiten.Image
+	aaDiscImg       *ebiten.Image
+	aaLineImg       *ebiten.Image
+	aaLineSubImg    *ebiten.Image
+	arenaFloorImg   *ebiten.Image
+	arenaStaticImg  *ebiten.Image
+	arenaStaticSeed uint64
+	arenaStaticInit bool
+	fxInitOnce      bool
+	sharedDrawOp    ebiten.DrawImageOptions
 )
 
 func ensureFXTextures() {
@@ -87,6 +95,50 @@ func ensureFXTextures() {
 	}
 	glowRingImg.WritePixels(rpix)
 
+	// 2b. 64x64 SDF-antialiased solid white disc for zero-FBO GPU-batched circles
+	const dsz = 64
+	aaDiscImg = ebiten.NewImage(dsz, dsz)
+	dpix := make([]byte, dsz*dsz*4)
+	dhalf := float64(dsz-1) / 2.0
+	for y := 0; y < dsz; y++ {
+		for x := 0; x < dsz; x++ {
+			dx := float64(x) - dhalf
+			dy := float64(y) - dhalf
+			d := math.Sqrt(dx*dx + dy*dy)
+			// Smooth 1.5px SDF edge around radius 30.0
+			a := 30.75 - d
+			if a <= 0 {
+				continue
+			}
+			if a > 1.5 {
+				a = 1.5
+			}
+			av := uint8((a / 1.5) * 255)
+			idx := (y*dsz + x) * 4
+			dpix[idx+0] = av
+			dpix[idx+1] = av
+			dpix[idx+2] = av
+			dpix[idx+3] = av
+		}
+	}
+	aaDiscImg.WritePixels(dpix)
+
+	// 2c. 4x6 vertically feathered white line strip (subimage x=1..3 avoids endpoint bleed)
+	// Effective visual height = 4.0 texels, centered at y=3.0, with smooth 1-texel AA borders.
+	aaLineImg = ebiten.NewImage(4, 6)
+	lpix := make([]byte, 4*6*4)
+	for y := 1; y <= 4; y++ {
+		for x := 0; x < 4; x++ {
+			idx := (y*4 + x) * 4
+			lpix[idx+0] = 255
+			lpix[idx+1] = 255
+			lpix[idx+2] = 255
+			lpix[idx+3] = 255
+		}
+	}
+	aaLineImg.WritePixels(lpix)
+	aaLineSubImg = aaLineImg.SubImage(image.Rect(1, 0, 3, 6)).(*ebiten.Image)
+
 	// 3. Cached high-detail arena floor with subtle radial lighting, sector lines & corner crosshairs
 	aw := sim.GridW * TileSize
 	ah := sim.GridH * TileSize
@@ -154,9 +206,102 @@ func ensureFXTextures() {
 
 func drawArenaFloor(dst *ebiten.Image, sx, sy float32) {
 	ensureFXTextures()
-	op := &ebiten.DrawImageOptions{}
-	op.GeoM.Translate(float64(GridX+sx), float64(GridY+sy))
-	dst.DrawImage(arenaFloorImg, op)
+	sharedDrawOp.GeoM.Reset()
+	sharedDrawOp.ColorScale.Reset()
+	sharedDrawOp.Blend = ebiten.BlendSourceOver
+	sharedDrawOp.Filter = ebiten.FilterNearest
+	sharedDrawOp.GeoM.Translate(float64(GridX+sx), float64(GridY+sy))
+	dst.DrawImage(arenaFloorImg, &sharedDrawOp)
+}
+
+// drawArenaMap draws the cached floor + static rock pillars baked once per room seed.
+func drawArenaMap(dst *ebiten.Image, board *sim.Board, sx, sy float32) {
+	ensureFXTextures()
+	if !arenaStaticInit || arenaStaticSeed != board.Seed || arenaStaticImg == nil {
+		aw := sim.GridW * TileSize
+		ah := sim.GridH * TileSize
+		if arenaStaticImg == nil {
+			arenaStaticImg = ebiten.NewImage(aw, ah)
+		} else {
+			arenaStaticImg.Clear()
+		}
+		sharedDrawOp.GeoM.Reset()
+		sharedDrawOp.ColorScale.Reset()
+		sharedDrawOp.Blend = ebiten.BlendSourceOver
+		sharedDrawOp.Filter = ebiten.FilterNearest
+		arenaStaticImg.DrawImage(arenaFloorImg, &sharedDrawOp)
+		for y := 0; y < sim.GridH; y++ {
+			for x := 0; x < sim.GridW; x++ {
+				if board.Cells[y][x] == sim.CellRock {
+					drawRockTile(arenaStaticImg, float32(x*TileSize), float32(y*TileSize))
+				}
+			}
+		}
+		arenaStaticSeed = board.Seed
+		arenaStaticInit = true
+	}
+	sharedDrawOp.GeoM.Reset()
+	sharedDrawOp.ColorScale.Reset()
+	sharedDrawOp.Blend = ebiten.BlendSourceOver
+	sharedDrawOp.Filter = ebiten.FilterNearest
+	sharedDrawOp.GeoM.Translate(float64(GridX+sx), float64(GridY+sy))
+	dst.DrawImage(arenaStaticImg, &sharedDrawOp)
+}
+
+// drawAACircle renders a smooth GPU-antialiased filled circle via batched DrawImage (zero stencil FBO switches).
+func drawAACircle(dst *ebiten.Image, cx, cy, radius float32, c color.RGBA) {
+	if c.A == 0 || radius <= 0.1 {
+		return
+	}
+	ensureFXTextures()
+	scale := float64(radius) / 30.0
+	sharedDrawOp.GeoM.Reset()
+	sharedDrawOp.ColorScale.Reset()
+	sharedDrawOp.Blend = ebiten.BlendSourceOver
+	sharedDrawOp.Filter = ebiten.FilterLinear
+	sharedDrawOp.GeoM.Translate(-31.5, -31.5)
+	sharedDrawOp.GeoM.Scale(scale, scale)
+	sharedDrawOp.GeoM.Translate(float64(cx), float64(cy))
+	sharedDrawOp.ColorScale.ScaleWithColor(c)
+	dst.DrawImage(aaDiscImg, &sharedDrawOp)
+}
+
+// drawAALine renders a smooth GPU-antialiased line segment via batched DrawImage (zero stencil FBO switches).
+func drawAALine(dst *ebiten.Image, x0, y0, x1, y1, width float32, c color.RGBA) {
+	if c.A == 0 || width <= 0.05 {
+		return
+	}
+	dx := float64(x1 - x0)
+	dy := float64(y1 - y0)
+	length := math.Hypot(dx, dy)
+	if length < 0.05 {
+		return
+	}
+	ensureFXTextures()
+	sharedDrawOp.GeoM.Reset()
+	sharedDrawOp.ColorScale.Reset()
+	sharedDrawOp.Blend = ebiten.BlendSourceOver
+	sharedDrawOp.Filter = ebiten.FilterLinear
+	sharedDrawOp.GeoM.Translate(-1.0, -3.0)
+	sharedDrawOp.GeoM.Scale(length/2.0, float64(width)/4.0)
+	sharedDrawOp.GeoM.Rotate(math.Atan2(dy, dx))
+	sharedDrawOp.GeoM.Translate(float64(x0+x1)*0.5, float64(y0+y1)*0.5)
+	sharedDrawOp.ColorScale.ScaleWithColor(c)
+	dst.DrawImage(aaLineSubImg, &sharedDrawOp)
+}
+
+// drawAACircleStroke renders a smooth GPU-antialiased stroked circle using batched drawAALine segments.
+func drawAACircleStroke(dst *ebiten.Image, cx, cy, radius, strokeW float32, c color.RGBA) {
+	if c.A == 0 || radius <= 0.5 || strokeW <= 0.05 {
+		return
+	}
+	segs := 20
+	if radius > 40 {
+		segs = 48
+	} else if radius > 14 {
+		segs = 28
+	}
+	drawRegularPoly(dst, cx, cy, radius, segs, 0, c, strokeW)
 }
 
 func drawGlowOrb(dst *ebiten.Image, cx, cy, radius float32, c color.RGBA, intensity float32) {
@@ -164,18 +309,20 @@ func drawGlowOrb(dst *ebiten.Image, cx, cy, radius float32, c color.RGBA, intens
 	if intensity <= 0.01 || radius <= 1 {
 		return
 	}
-	op := &ebiten.DrawImageOptions{}
+	sharedDrawOp.GeoM.Reset()
+	sharedDrawOp.ColorScale.Reset()
 	scale := float64(radius*2) / 64.0
-	op.GeoM.Translate(-32, -32)
-	op.GeoM.Scale(scale, scale)
-	op.GeoM.Translate(float64(cx), float64(cy))
-	op.Blend = ebiten.BlendLighter
+	sharedDrawOp.GeoM.Translate(-32, -32)
+	sharedDrawOp.GeoM.Scale(scale, scale)
+	sharedDrawOp.GeoM.Translate(float64(cx), float64(cy))
+	sharedDrawOp.Blend = ebiten.BlendLighter
+	sharedDrawOp.Filter = ebiten.FilterLinear
 	r := float32(c.R) / 255.0 * intensity
 	g := float32(c.G) / 255.0 * intensity
 	b := float32(c.B) / 255.0 * intensity
 	a := float32(c.A) / 255.0 * intensity
-	op.ColorScale.Scale(r, g, b, a)
-	dst.DrawImage(glowOrbImg, op)
+	sharedDrawOp.ColorScale.Scale(r, g, b, a)
+	dst.DrawImage(glowOrbImg, &sharedDrawOp)
 }
 
 func drawGlowRing(dst *ebiten.Image, cx, cy, radius float32, c color.RGBA, intensity float32) {
@@ -183,18 +330,20 @@ func drawGlowRing(dst *ebiten.Image, cx, cy, radius float32, c color.RGBA, inten
 	if intensity <= 0.01 || radius <= 2 {
 		return
 	}
-	op := &ebiten.DrawImageOptions{}
+	sharedDrawOp.GeoM.Reset()
+	sharedDrawOp.ColorScale.Reset()
 	scale := float64(radius*2) / 96.0
-	op.GeoM.Translate(-48, -48)
-	op.GeoM.Scale(scale, scale)
-	op.GeoM.Translate(float64(cx), float64(cy))
-	op.Blend = ebiten.BlendLighter
+	sharedDrawOp.GeoM.Translate(-48, -48)
+	sharedDrawOp.GeoM.Scale(scale, scale)
+	sharedDrawOp.GeoM.Translate(float64(cx), float64(cy))
+	sharedDrawOp.Blend = ebiten.BlendLighter
+	sharedDrawOp.Filter = ebiten.FilterLinear
 	r := float32(c.R) / 255.0 * intensity
 	g := float32(c.G) / 255.0 * intensity
 	b := float32(c.B) / 255.0 * intensity
 	a := float32(c.A) / 255.0 * intensity
-	op.ColorScale.Scale(r, g, b, a)
-	dst.DrawImage(glowRingImg, op)
+	sharedDrawOp.ColorScale.Scale(r, g, b, a)
+	dst.DrawImage(glowRingImg, &sharedDrawOp)
 }
 
 type ParticleKind uint8
@@ -693,34 +842,51 @@ func (fx *FXManager) SmoothTurretAngle(c sim.Coord, targetAngle float64, hasTarg
 func (fx *FXManager) DrawAmbient(screen *ebiten.Image, animTick int) {
 	for _, m := range fx.motes {
 		pulse := float32(0.35 + 0.35*math.Sin(float64(animTick)*0.04+m.Phase))
-		vector.DrawFilledCircle(screen, m.X+fx.ShakeX, m.Y+fx.ShakeY, m.Size, withAlpha(m.Col, uint8(pulse*110)), true)
+		drawAACircle(screen, m.X+fx.ShakeX, m.Y+fx.ShakeY, m.Size, withAlpha(m.Col, uint8(pulse*110)))
 	}
 }
 
 func (fx *FXManager) DrawParticles(screen *ebiten.Image) {
+	if len(fx.particles) == 0 {
+		return
+	}
 	sx, sy := fx.ShakeX, fx.ShakeY
-	for _, p := range fx.particles {
+
+	// Pass 1: all additive BlendLighter glows & rings in a single uninterrupted GPU batch.
+	for i := range fx.particles {
+		p := &fx.particles[i]
 		alphaFrac := p.Life / p.MaxLife
-		if alphaFrac < 0 {
-			alphaFrac = 0
+		if alphaFrac <= 0 {
+			continue
 		}
 		px, py := p.X+sx, p.Y+sy
-
 		switch p.Kind {
 		case PartRing:
 			drawGlowRing(screen, px, py, p.Size, p.Col, alphaFrac*0.95)
 		case PartSpark:
 			drawGlowOrb(screen, px, py, p.Size*2.4, p.Col, alphaFrac*0.65)
-			vector.DrawFilledCircle(screen, px, py, p.Size*alphaFrac, withAlpha(color.RGBA{255, 255, 255, 255}, uint8(alphaFrac*240)), true)
+		case PartShard:
+			rad := p.Size * (0.4 + 0.6*alphaFrac)
+			drawGlowOrb(screen, px, py, rad*1.6, p.Col, alphaFrac*0.45)
+		}
+	}
+
+	// Pass 2: all BlendSourceOver bright cores, shards & frost crystals in a single batch.
+	for i := range fx.particles {
+		p := &fx.particles[i]
+		alphaFrac := p.Life / p.MaxLife
+		if alphaFrac <= 0 {
+			continue
+		}
+		px, py := p.X+sx, p.Y+sy
+		switch p.Kind {
+		case PartSpark:
+			drawAACircle(screen, px, py, p.Size*alphaFrac, withAlpha(color.RGBA{255, 255, 255, 255}, uint8(alphaFrac*240)))
 		case PartShard:
 			rad := p.Size * (0.4 + 0.6*alphaFrac)
 			col := withAlpha(p.Col, uint8(alphaFrac*240))
-			x1 := px + float32(math.Cos(p.Angle))*rad
-			y1 := py + float32(math.Sin(p.Angle))*rad
-			x2 := px - float32(math.Cos(p.Angle))*rad*0.8
-			y2 := py - float32(math.Sin(p.Angle))*rad*0.8
-			vector.StrokeLine(screen, x1, y1, x2, y2, 2.2, col, true)
-			drawGlowOrb(screen, px, py, rad*1.6, p.Col, alphaFrac*0.45)
+			cosA, sinA := float32(math.Cos(p.Angle))*rad, float32(math.Sin(p.Angle))*rad
+			drawAALine(screen, px+cosA, py+sinA, px-cosA*0.8, py-sinA*0.8, 2.2, col)
 		case PartFrost:
 			rad := p.Size * alphaFrac
 			drawRegularPoly(screen, px, py, rad, 6, p.Angle, withAlpha(p.Col, uint8(alphaFrac*220)), 1.4)

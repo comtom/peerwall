@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -104,15 +105,20 @@ type Game struct {
 	unregUnload  func()
 
 	// Local UI state
-	tool           ToolMode
-	pingPresetIdx  int
-	selectedTile   *sim.Coord
-	hoverTile      *sim.Coord
-	hoverCanPlace  bool
-	hoverPath      []sim.Coord
-	statusToast    string
-	statusToastTTL int
-	animTick       int
+	tool              ToolMode
+	pingPresetIdx     int
+	selectedTile      *sim.Coord
+	hoverTile         *sim.Coord
+	hoverCanPlace     bool
+	hoverPath         []sim.Coord
+	hoverCacheValid   bool
+	hoverCacheTile    sim.Coord
+	hoverCacheTool    ToolMode
+	hoverCacheBoard   *sim.Board
+	sortedBuildTowers []*sim.Tower
+	statusToast       string
+	statusToastTTL    int
+	animTick          int
 
 	// Replay playback state
 	replaying       bool
@@ -192,6 +198,8 @@ func (g *Game) joinRoom() {
 	g.room.Players[p.PubKey] = p
 
 	g.snap = sim.ReduceRoomState(g.room)
+	g.refreshSortedBuildTowers()
+	g.hoverCacheValid = false
 	g.lastSeenWave = g.snap.LastCompletedWave
 	g.inLobby = false
 	g.kickedMsg = ""
@@ -327,7 +335,9 @@ func (g *Game) Update() error {
 		return nil
 	}
 	g.noteFrameResume(now)
-	g.checkPeerDisconnects(now)
+	if g.animTick%30 == 0 {
+		g.checkPeerDisconnects(now)
+	}
 	g.updateHover()
 	g.handleHotkeys()
 	g.handleClicks()
@@ -436,6 +446,7 @@ func (g *Game) drainRemoteUpdates() {
 	g.pendingRemote = nil
 	g.mu.Unlock()
 
+	prevRoom := g.room
 	prevGone := g.room.EffectiveLeftWaves()
 
 	changed := false
@@ -465,6 +476,8 @@ func (g *Game) drainRemoteUpdates() {
 		}
 		return
 	}
+
+	needsReduce := restarted || roomGameplayChanged(prevRoom, g.room)
 
 	if restarted {
 		g.stopReplay()
@@ -517,7 +530,8 @@ func (g *Game) drainRemoteUpdates() {
 		p.Sign(g.room.RoomID, g.identity)
 		g.room.Players[p.PubKey] = p
 		needsReply = true
-	} else {
+		needsReduce = true
+	} else if needsReduce {
 		// If we joined at wave 1 locally before syncing an existing room, fix wave/color clash cleanly.
 		snapTmp := sim.ReduceRoomState(g.room)
 		newColor := g.pickNonConflictingColor(me.PubKey, me.ColorIdx)
@@ -546,10 +560,53 @@ func (g *Game) drainRemoteUpdates() {
 		}
 	}
 
-	g.recomputeSnapshot(true)
+	if needsReduce {
+		g.recomputeSnapshot(true)
+	}
 	if needsReply {
 		_ = g.transport.Publish(g.room)
 	}
+}
+
+// roomGameplayChanged reports whether anything other than pure heartbeat Seq/Sig fields changed,
+// avoiding full wave re-simulation on every 10-second liveness heartbeat.
+func roomGameplayChanged(prev, next *sim.RoomState) bool {
+	if prev == nil || next == nil {
+		return true
+	}
+	if prev.Epoch != next.Epoch || prev.Seed != next.Seed || len(prev.Players) != len(next.Players) || len(prev.Waves) != len(next.Waves) {
+		return true
+	}
+	for pk, np := range next.Players {
+		op, ok := prev.Players[pk]
+		if !ok ||
+			op.Name != np.Name ||
+			op.ColorIdx != np.ColorIdx ||
+			op.JoinedWave != np.JoinedWave ||
+			op.KickedWave != np.KickedWave ||
+			op.LeftWave != np.LeftWave ||
+			len(op.Evicted) != len(np.Evicted) {
+			return true
+		}
+		for ek, ev := range np.Evicted {
+			if op.Evicted[ek] != ev {
+				return true
+			}
+		}
+	}
+	for w, nwm := range next.Waves {
+		owm := prev.Waves[w]
+		if len(owm) != len(nwm) {
+			return true
+		}
+		for pk, nplan := range nwm {
+			oplan, ok := owm[pk]
+			if !ok || oplan.Rev != nplan.Rev || oplan.Ready != nplan.Ready || oplan.ForceLaunch != nplan.ForceLaunch {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (g *Game) pickNonConflictingColor(myKey string, preferred int) int {
@@ -574,12 +631,32 @@ func (g *Game) pickNonConflictingColor(myKey string, preferred int) int {
 	return preferred % sim.MaxPlayers
 }
 
+func (g *Game) refreshSortedBuildTowers() {
+	if g.snap == nil || g.snap.BuildBoard == nil {
+		g.sortedBuildTowers = g.sortedBuildTowers[:0]
+		return
+	}
+	towers := g.sortedBuildTowers[:0]
+	for _, t := range g.snap.BuildBoard.Towers {
+		towers = append(towers, t)
+	}
+	sort.Slice(towers, func(i, j int) bool {
+		if towers[i].Y != towers[j].Y {
+			return towers[i].Y < towers[j].Y
+		}
+		return towers[i].X < towers[j].X
+	})
+	g.sortedBuildTowers = towers
+}
+
 func (g *Game) recomputeSnapshot(autoReplay bool) {
 	var prevTowers map[sim.Coord]*sim.Tower
 	if g.snap != nil && g.snap.BuildBoard != nil {
 		prevTowers = g.snap.BuildBoard.Towers
 	}
 	g.snap = sim.ReduceRoomState(g.room)
+	g.refreshSortedBuildTowers()
+	g.hoverCacheValid = false
 
 	// Trigger neon build/upgrade/repair bursts + SFX whenever any player (local or remote!) edits a tower
 	if prevTowers != nil && g.snap.BuildBoard != nil {
@@ -672,6 +749,8 @@ func (g *Game) restartRoom() {
 	g.idleWave = 1
 	g.stopReplay()
 	g.snap = sim.ReduceRoomState(g.room)
+	g.refreshSortedBuildTowers()
+	g.hoverCacheValid = false
 	_ = g.transport.Publish(g.room)
 	g.sfx.Play(SfxReady, g.animTick)
 	g.toast(fmt.Sprintf("ROOM RESTARTED! New fortress (Run #%d)", nextEpoch+1))
@@ -918,6 +997,7 @@ func (g *Game) updateHover() {
 		g.hoverTile = nil
 		g.hoverCanPlace = false
 		g.hoverPath = nil
+		g.hoverCacheValid = false
 		return
 	}
 	c := sim.Coord{X: gx, Y: gy}
@@ -925,12 +1005,20 @@ func (g *Game) updateHover() {
 
 	if !g.replaying && g.snap != nil && g.snap.BuildBoard != nil {
 		if _, isBuild := g.tool.TowerKind(); isBuild {
+			if g.hoverCacheValid && g.hoverCacheTile == c && g.hoverCacheTool == g.tool && g.hoverCacheBoard == g.snap.BuildBoard {
+				return
+			}
 			ok, path := g.snap.BuildBoard.PreviewBuildPath(gx, gy)
 			g.hoverCanPlace = ok
 			g.hoverPath = path
+			g.hoverCacheValid = true
+			g.hoverCacheTile = c
+			g.hoverCacheTool = g.tool
+			g.hoverCacheBoard = g.snap.BuildBoard
 		} else {
 			g.hoverCanPlace = false
 			g.hoverPath = nil
+			g.hoverCacheValid = false
 		}
 	}
 }
